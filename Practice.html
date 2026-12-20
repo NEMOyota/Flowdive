@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+  />
+  <title>离线登记表</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f6fa;
+      color: #202939;
+      font:
+        18px "Noto Sans CJK SC",
+        "Microsoft YaHei",
+        sans-serif;
+    }
+    main {
+      width: min(82vw, 670px);
+      margin: 5vh auto;
+      background: white;
+      border: 1px solid #dae0e9;
+      padding: 32px 46px;
+      border-radius: 20px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid #e5e9ef;
+      padding-bottom: 21px;
+    }
+    h1 {
+      font-weight: 600;
+      font-size: 27px;
+      margin: 0;
+      letter-spacing: 1px;
+    }
+    header span {
+      margin-left: auto;
+      font-size: 15px;
+      color: #526273;
+    }
+    .mark {
+      border-radius: 10px;
+      background: #e0f1f1;
+      color: #147574;
+      display: grid;
+      place-items: center;
+      width: 42px;
+      height: 42px;
+      font-weight: 700;
+    }
+    label {
+      display: block;
+      font-size: 20px;
+      margin-top: 22px;
+      font-weight: 500;
+    }
+    input {
+      display: block;
+      width: 100%;
+      font-size: 24px;
+      padding: 0 16px;
+      height: 64px;
+      border-radius: 10px;
+      margin: 9px 0;
+      border: 1.8px solid #a5b1c3;
+      color: #182338;
+      background: #fbfcfe;
+    }
+    footer {
+      display: flex;
+      align-items: center;
+      margin-top: 32px;
+      gap: 15px;
+    }
+    button {
+      margin-left: auto;
+      color: white;
+      background: #136b65;
+      border: 0;
+      padding: 13px 38px;
+      border-radius: 10px;
+      font-size: 20px;
+    }
+    button:disabled {
+      background: #708a86;
+    }
+    output {
+      font-size: 17px;
+      color: #536277;
+    }
+  </style>
+  <main>
+    <header>
+      <div class="mark">FL</div>
+      <h1>访客登记</h1>
+      <span>本地演示 · 离线</span>
+    </header>
+    <label>姓名<input id="name" autocomplete="off" maxlength="40" /></label>
+    <label>城市<input id="city" autocomplete="off" maxlength="40" /></label>
+    <footer><output id="state">尚未提交</output><button type="button" id="submit">提交</button></footer>
+  </main>
+  <script>
+    window.rev = 0;
+    const button = document.querySelector("button");
+    const state = document.querySelector("output");
+    document.addEventListener("input", () => {
+      window.rev++;
+      state.textContent = "尚未提交";
+      button.disabled = false;
+    });
+    button.addEventListener("click", () => {
+      window.rev++;
+      state.textContent = "已提交到本地演示页";
+      button.disabled = true;
+    });
+  </script>
+</html>

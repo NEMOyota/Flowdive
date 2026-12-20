@@ -1,19 +1,12 @@
-# Flowdive
+# Flowdive v0.2.0
 
-Windows 桌面助手。你可以用普通话下达指令，让助手观察选定的窗口，分步点击、输入和滚动，并通过新截图核对操作结果。
+Windows 10/11 x64 悬浮助手。采集选定窗口，按语音或文字指令执行操作，并用新截图复查结果。
 
-[下载 Windows x64 便携版 v0.1.0](https://github.com/NEMOyota/Flowdive/releases/download/v0.1.0/FlowLive-Windows-x64.zip) · [查看发布记录](https://github.com/NEMOyota/Flowdive/releases)
+[下载 Windows x64 便携版](https://github.com/NEMOyota/Flowdive/releases/download/v0.2.0/Flowdive-Windows-x64.zip) · [发布说明与校验文件](https://github.com/NEMOyota/Flowdive/releases/tag/v0.2.0) · [详细使用说明](docs/desktop.md)
 
-适用于 Windows 10/11 x64。本版沿用 FlowLive 客户端名称，包含 Python 运行环境和离线中文语音识别模型。看图与规划动作需要自备兼容的视觉模型 API 和密钥。
+1. 解压便携包，连接 Tailscale。运行 `Connect-nemo.cmd`，登录后保留命令行窗口。
+2. 运行 `Start-Flowdive.cmd`，输入 Strata API 密钥。包内不含登录凭据。
+3. 在浏览器中打开 `Practice.html`，选择该窗口并开始预览。确认画面后开启监测，切到悬浮条。
+4. 「指令」在本机转写语音，操作时按「我来」接管，按 **F8** 完全停止。「对话」使用 MiniCPM-o，麦克风音频发往服务器，对话不会触发操作。
 
-1. 完整解压，进入 `FlowLive` 文件夹，双击 `Start-FlowLive.cmd`。
-2. 连接可信的 Strata 视觉模型服务，HTTPS 地址以 `/v1` 结尾。
-3. 用浏览器打开 `Practice.html`，选择练习页窗口并开始预览。确认画面正确后再开启语音和单窗口自主执行。
-4. 试着说“帮我在姓名输入小明，在城市输入杭州”。需要停止时按住 **F8** 或点“停止共享”。
-
-**隐私与使用范围**　语音在本机转写。发起模型请求时，客户端会将指令和选定窗口的截图发给配置的服务，授权后会产生真实键鼠输入。请避开敏感窗口。详见包内 `使用说明.txt`。
-
-此版本为桌面预览版。已完成压缩包校验和桌面自动化测试，尚未在 Windows 真机上验证完整操作流程。
-
-**SHA-256**  
-`286232b0a2be93d88560b722a666ec66ff747355d856d6d6e0178e046d9e0d41`
+启用模型分析后，客户端会向配置的模型服务发送指令和窗口截图。请避开敏感信息，在场核对操作。Windows 真机输入、窗口焦点和音频设备尚未验证。
