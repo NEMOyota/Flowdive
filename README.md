@@ -17,5 +17,5 @@ Qwen4、GUI-Owl 和 MiniCPM-o 的显卡分配保持不变。源码包包含转�
 Windows 包 SHA-256
 
 ```text
-98d6017204968c06859590c79eab708e3a5d2a456464255ae8be04dbb7d22d13
+71ae718851d507e522e6743614251ecafa07f7cbbd65c0955a5e595feae75786
 ```

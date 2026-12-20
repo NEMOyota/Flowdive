@@ -73,19 +73,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed() or self.path != "/v1/transcribe":
             return self.reply(403)
-        if self.headers.get_all("Content-Type") != ["application/octet-stream"]:
+        if self.headers.get_all("Content-Type") != ["application/vnd.flowdive.ima-adpcm"]:
             return self.reply(415)
         lengths = self.headers.get_all("Content-Length") or []
         if len(lengths) != 1 or not lengths[0].isdigit() or len(lengths[0]) > 6:
             return self.reply(400)
         size = int(lengths[0])
-        if not 640 <= size <= 640000 or size % 640:
+        if not 160 <= size <= 160000 or size % 160:
             return self.reply(400)
         audio = self.rfile.read(size)
         if len(audio) != size:
             return self.reply(400)
         try:
-            text = self.server.recognizer.transcribe(audio)
+            import audioop
+
+            pcm, _ = audioop.adpcm2lin(audio, 2, None)
+            text = self.server.recognizer.transcribe(pcm)
         except Exception:
             return self.reply(503)
         self.reply(200, {"text": text})

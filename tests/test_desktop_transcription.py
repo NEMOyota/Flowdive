@@ -5,7 +5,7 @@ from flowlive.desktop.protocol import DesktopError
 from flowlive.desktop.voice import CommandASR
 
 
-async def test_transcription_uses_only_tunnel_and_pcm(monkeypatch):
+async def test_transcription_uses_only_tunnel_and_compressed_audio(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://untrusted.invalid")
     samples = b"\x12\x34" * 320
     calls = []
@@ -17,8 +17,8 @@ async def test_transcription_uses_only_tunnel_and_pcm(monkeypatch):
         if req.method == "GET":
             assert not req.content
             return httpx.Response(200, json={"status": "ok", "service": "flowdive-command-v1"})
-        assert req.headers["content-type"] == "application/octet-stream"
-        assert req.content == samples
+        assert req.headers["content-type"] == "application/vnd.flowdive.ima-adpcm"
+        assert len(req.content) == len(samples) // 4
         return httpx.Response(200, json={"text": "帮我点击姓名"})
 
     client = CommandASR(transport=httpx.MockTransport(handle))

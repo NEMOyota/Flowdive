@@ -23,7 +23,7 @@ class CommandASR:
         self.transport = transport
 
     async def _request(self, method, path, pcm=None):
-        headers = {"Content-Type": "application/octet-stream"} if pcm is not None else {}
+        headers = {"Content-Type": "application/vnd.flowdive.ima-adpcm"} if pcm is not None else {}
         try:
             async with (
                 asyncio.timeout(10),
@@ -56,7 +56,11 @@ class CommandASR:
     async def transcribe(self, pcm):
         if not 640 <= len(pcm) <= 640000 or len(pcm) % 640:
             raise DesktopError("语音片段格式错误。")
-        result = await self._request("POST", "/v1/transcribe", pcm)
+        # Embedded CPython 3.12 ships audioop. Reset ADPCM state for every utterance.
+        import audioop
+
+        encoded, _ = audioop.lin2adpcm(pcm, 2, None)
+        result = await self._request("POST", "/v1/transcribe", encoded)
         text = result.get("text")
         if (
             set(result) != {"text"}
