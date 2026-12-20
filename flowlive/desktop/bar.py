@@ -88,7 +88,7 @@ class Bar(QWidget):
 
         self.watch = button("监测", panel.watch, toggle=True)
         self.mic = button("指令", panel.toggle_mic, toggle=True)
-        self.mic.setToolTip("本机识别语音，说「帮我…」下达操作指令")
+        self.mic.setToolTip("指令语音发送至 nemo-server 转写，说「帮我…」下达操作指令")
         self.chat = button("对话", panel.toggle_chat, toggle=True)
         self.chat.setToolTip("与 MiniCPM-o 通话。此时麦克风音频发往服务器，语音不执行操作")
         self.primary = button("执行", self.next_action, "main")

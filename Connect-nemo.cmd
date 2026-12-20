@@ -17,7 +17,8 @@ echo Close this window or press Ctrl+C to disconnect.
  -o ConnectTimeout=15 ^
  -L 127.0.0.1:18080:127.0.0.1:8080 ^
  -L 127.0.0.1:18722:127.0.0.1:18722 ^
- -L 127.0.0.1:18723:127.0.0.1:18723 nemo@nemo-server
+ -L 127.0.0.1:18723:127.0.0.1:18723 ^
+ -L 127.0.0.1:18724:127.0.0.1:18724 nemo@nemo-server
 if errorlevel 1 (
     echo Connection failed. Check Tailscale, host key, SSH login and local ports.
     pause

@@ -10,12 +10,10 @@ if not exist ".venv-desktop\Scripts\python.exe" (
     py -3.12 -m venv .venv-desktop
     if errorlevel 1 goto failed
 )
-if not exist ".venv-desktop\.ready-02" (
+if not exist ".venv-desktop\.ready-021" (
     ".venv-desktop\Scripts\python.exe" -m pip install --only-binary=:all: -r requirements\desktop.lock
     if errorlevel 1 goto failed
-    ".venv-desktop\Scripts\python.exe" -X utf8 -m flowlive.desktop.prepare
-    if errorlevel 1 goto failed
-    echo installed> ".venv-desktop\.ready-02"
+    echo installed> ".venv-desktop\.ready-021"
 )
 ".venv-desktop\Scripts\python.exe" -B -X utf8 -m flowlive.desktop
 if errorlevel 1 goto failed

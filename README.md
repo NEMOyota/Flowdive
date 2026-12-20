@@ -1,12 +1,21 @@
-# Flowdive v0.2.0
+## Flowdive v0.2.1 · Windows x64 无模型便携版
 
-Windows 10/11 x64 悬浮助手。采集选定窗口，按语音或文字指令执行操作，并用新截图复查结果。
+下载 **Flowdive-Windows-x64.zip**（50.6 MiB）。客户端不含模型权重或 ONNX 推理库，启动时不会下载模型。
 
-[下载 Windows x64 便携版](https://github.com/NEMOyota/Flowdive/releases/download/v0.2.0/Flowdive-Windows-x64.zip) · [发布说明与校验文件](https://github.com/NEMOyota/Flowdive/releases/tag/v0.2.0) · [详细使用说明](docs/desktop.md)
+### 升级步骤
 
-1. 解压便携包，连接 Tailscale。运行 `Connect-nemo.cmd`，登录后保留命令行窗口。
-2. 运行 `Start-Flowdive.cmd`，输入 Strata API 密钥。包内不含登录凭据。
-3. 在浏览器中打开 `Practice.html`，选择该窗口并开始预览。确认画面后开启监测，切到悬浮条。
-4. 「指令」在本机转写语音，操作时按「我来」接管，按 **F8** 完全停止。「对话」使用 MiniCPM-o，麦克风音频发往服务器，对话不会触发操作。
+1. 关闭旧版助手和旧 SSH 转发窗口，将新版完整解压到一个新目录。
+2. 确认 Windows 已接入 Tailscale，双击新版 `Connect-nemo.cmd`，保留命令行窗口。新版新增服务器指令转写端口 18724。
+3. 启动 `Start-Flowdive.cmd`，输入 Strata API 密钥。先在 `Practice.html` 里测试。
 
-启用模型分析后，客户端会向配置的模型服务发送指令和窗口截图。请避开敏感信息，在场核对操作。Windows 真机输入、窗口焦点和音频设备尚未验证。
+### 语音和隐私
+
+开启「指令」后，电脑检测说话和停顿，语音片段通过 SSH 发往 nemo-server，由 CPU 转写，可能包括环境人声。「对话」由 MiniCPM-o 独立处理，不会触发桌面操作。转写服务不可用时可输入文字，紧急停止请按 F8。
+
+Qwen4、GUI-Owl 和 MiniCPM-o 的显卡分配保持不变。源码包包含转写服务的部署说明。客户端已经过 Linux 自动化和 Qt 离屏测试，尚未在 Windows 真机验证输入、焦点与音频设备。
+
+Windows 包 SHA-256
+
+```text
+98d6017204968c06859590c79eab708e3a5d2a456464255ae8be04dbb7d22d13
+```

@@ -12,8 +12,6 @@ pycparser==3.12
 pydantic==2.12.5
 pydantic-core==2.41.5
 pyside6-essentials==6.10.2
-sherpa-onnx==2.0.4
-sherpa-onnx-core==2.0.4
 shiboken6==6.10.2
 sounddevice==0.5.6
 typing-extensions==4.16.0

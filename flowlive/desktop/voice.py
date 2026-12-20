@@ -1,12 +1,13 @@
-"""Explicit microphone session. Raw PCM and speech recognition stay on this PC."""
+"""Local speech detection. Only completed commands go to the SSH-forwarded transcriber."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import json
 import re
 from collections import deque
-from pathlib import Path
+
+import httpx
 
 from flowlive.core.media import VoiceGate
 from flowlive.core.memory import STOP, compact
@@ -14,40 +15,57 @@ from flowlive.core.memory import STOP, compact
 from .protocol import DesktopError
 from .session import Desktop
 
-ASR_DIR = Path(__file__).resolve().parents[2] / "models" / "paraformer-zh"
-FILES = {
-    "model.int8.onnx": "f36a0433bcf096bd6d6f11b80a3ac8bed110bdca632fe0d731df8d1a84475945",
-    "tokens.txt": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6",
-}
 
+class CommandASR:
+    """The only endpoint that may supply a command transcript. Never share the planner's key."""
 
-def valid(path: Path, *, expected: str | None = None):
-    if not path.is_file():
-        return False
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest() == FILES[expected or path.name]
+    def __init__(self, *, transport=None):
+        self.transport = transport
 
+    async def _request(self, method, path, pcm=None):
+        headers = {"Content-Type": "application/octet-stream"} if pcm is not None else {}
+        try:
+            async with (
+                asyncio.timeout(10),
+                httpx.AsyncClient(
+                    base_url="http://127.0.0.1:18724",
+                    timeout=httpx.Timeout(8, connect=3),
+                    follow_redirects=False,
+                    trust_env=False,
+                    transport=self.transport,
+                ) as client,
+                client.stream(method, path, content=pcm, headers=headers) as response,
+            ):
+                response.raise_for_status()
+                payload = bytearray()
+                async for part in response.aiter_bytes():
+                    if len(payload) + len(part) > 4096:
+                        raise ValueError
+                    payload.extend(part)
+                obj = json.loads(payload)
+                if not isinstance(obj, dict):
+                    raise ValueError
+                return obj
+        except (httpx.HTTPError, TimeoutError, ValueError, RecursionError):
+            raise DesktopError("指令转写不可用，请检查 18724 转发。仍可用文字或 F8。") from None
 
-class Paraformer:
-    def __init__(self, folder=ASR_DIR):
-        import sherpa_onnx
+    async def check(self):
+        if await self._request("GET", "/health") != {"service": "flowdive-command-v1", "status": "ok"}:
+            raise DesktopError("未找到 nemo-server 指令转写服务。")
 
-        if not all(valid(folder / name) for name in FILES):
-            raise DesktopError("请先运行语音模型准备命令。")
-        self.model = sherpa_onnx.OfflineRecognizer.from_paraformer(
-            paraformer=str(folder / "model.int8.onnx"),
-            tokens=str(folder / "tokens.txt"),
-            num_threads=3,
-            provider="cpu",
-        )
-
-    def transcribe(self, pcm):
-        import numpy as np
-
-        stream = self.model.create_stream()
-        stream.accept_waveform(16000, np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768)
-        self.model.decode_stream(stream)
-        return stream.result.text.strip()
+    async def transcribe(self, pcm):
+        if not 640 <= len(pcm) <= 640000 or len(pcm) % 640:
+            raise DesktopError("语音片段格式错误。")
+        result = await self._request("POST", "/v1/transcribe", pcm)
+        text = result.get("text")
+        if (
+            set(result) != {"text"}
+            or not isinstance(text, str)
+            or len(text) > 320
+            or not text.isprintable()
+        ):
+            raise DesktopError("指令转写结果无效，已忽略。")
+        return text.strip()
 
 
 class Microphone:
@@ -99,7 +117,7 @@ class Voice:
 
     def __init__(self, desk: Desktop, on_goal, auto, *, recognizer=None):
         self.desk, self.on_goal, self.auto = desk, on_goal, auto
-        self.recognizer = recognizer
+        self.recognizer = recognizer or CommandASR()
         self.gate = VoiceGate(self.onset, self.finish, threshold=530, silence_frames=26)
         self.mic = None
         self.loop = None
@@ -120,23 +138,20 @@ class Voice:
             return
         self.target = self.desk.target
         self.loop = loop
-        self.notice = "准备本地语音识别…"
+        self.notice = "检查服务器指令转写…"
         self.job = loop.create_task(self._open())
 
     async def _open(self):
         try:
-            if not self.recognizer:
-                self.recognizer = await asyncio.to_thread(Paraformer)
-            if self.target is not self.desk.target:
+            await self.recognizer.check()
+            if self.job is not asyncio.current_task() or self.target is not self.desk.target:
                 return
             self.mic = Microphone()
             self.last = self.desk.now()
-            self.notice = "正在聆听 · 说「帮我…」或「看看…」"
+            self.notice = "服务器转写开启 · 说「帮我…」或「看看…」"
         except Exception as exc:
             self.target = None
-            self.notice = (
-                str(exc) if isinstance(exc, DesktopError) else "请检查语音模型、默认麦克风和麦克风权限。"
-            )
+            self.notice = str(exc) if isinstance(exc, DesktopError) else "请检查默认麦克风和麦克风权限。"
         finally:
             if self.job is asyncio.current_task():
                 self.job = None
@@ -193,20 +208,23 @@ class Voice:
             return
         if self.job:
             self.job.cancel()
-        self.notice = "本地识别中…"
+        self.notice = "服务器转写中…"
         self.job = (self.loop or asyncio.get_running_loop()).create_task(
             self.decode(bytes(utterance.buffer), self.epoch, self.phrase)
         )
 
     async def decode(self, pcm, epoch, phrase):
         try:
-            transcript = await asyncio.to_thread(self.recognizer.transcribe, pcm)
+            transcript = await self.recognizer.transcribe(pcm)
             if (
                 epoch != self.desk.epoch
                 or self.target is not self.desk.target
                 or self.job is not asyncio.current_task()
                 or not self.enabled
             ):
+                return
+            if not transcript:
+                self.notice = "没有听清，请再说一次。"
                 return
             self.notice = "听到  " + transcript[:60]
             goal = transcript.strip()

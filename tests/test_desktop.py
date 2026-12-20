@@ -483,7 +483,7 @@ async def test_auto_discards_stale_model_target(desk):
 
 def speech(desk, transcript):
     class Recognizer:
-        def transcribe(self, pcm):
+        async def transcribe(self, pcm):
             return transcript
 
     voice = Voice(desk, lambda goal: None, lambda: True, recognizer=Recognizer())
@@ -519,7 +519,7 @@ async def test_voice_replaces_task_without_old_action(desk):
     assert len(desk.surface.dispatches) == 1
 
 
-async def test_ambient_speech_no_execution_or_upload(desk):
+async def test_ambient_transcript_never_reaches_planner(desk):
     for text in ("你好", "确认执行", "关闭网页", "喂", "继续", "横直"):
         voice = speech(desk, text)
         await finish_speech(voice)
@@ -527,12 +527,10 @@ async def test_ambient_speech_no_execution_or_upload(desk):
 
 
 async def test_f8_cancels_late_transcript(desk):
-    import threading
+    waiting = asyncio.Event()
 
-    waiting = threading.Event()
-
-    def slow(pcm):
-        waiting.wait(1)
+    async def slow(pcm):
+        await waiting.wait()
         return "帮我保存"
 
     voice = speech(desk, "")

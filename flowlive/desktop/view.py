@@ -266,7 +266,7 @@ class Panel(QMainWindow):
         task.addWidget(self.goal)
         row(task, self.look_btn, self.watch_btn, self.act_btn)
         self.disclosure = label(
-            "监测会发送画面。指令本机转写，远程对话会发送声音。按 F8 停止全部。", "muted", True
+            "监测会发送画面。指令和对话会发送声音到服务器。按 F8 停止全部。", "muted", True
         )
         task.addWidget(self.disclosure)
         self.output = QPlainTextEdit()

@@ -1,6 +1,8 @@
-﻿# Flowdive v0.2.0 · Windows x64 悬浮助手
+﻿# Flowdive v0.2.1 · Windows x64 悬浮助手
 
-用 Windows 客户端操作这台电脑。窗口采集、语音指令转写、权限确认和输入都在电脑上完成，nemo-server 负责模型推理。客户端不会监听远程控制端口。原来 18700 的网页只适合演示，不能控制 Windows。
+用 Windows 客户端操作这台电脑。窗口采集、语音分段、权限确认和输入在电脑上完成。nemo-server 负责指令转写和模型推理。Windows 包不含模型，启动时也不下载模型。客户端不会监听远程控制端口。原来 18700 的网页只适合演示，不能控制 Windows。
+
+**从 v0.2.0 升级**　关闭旧版助手和 SSH 窗口，把新版解压到新目录。请使用新版 `Connect-nemo.cmd`，旧脚本缺少指令转写端口。
 
 ## 第一次连接
 
@@ -16,7 +18,7 @@
 | 入口 | 操作 |
 |---|---|
 | 监测 | 高亮时，自动分析所选窗口的变化。再次点击只关闭变化分析，本机预览仍在。 |
-| 指令 | 本地 Paraformer 识别普通话。“帮我…”提出操作，“看看…”只读问答，“监测…”设置观察目标。操作指令和截图发给模型。 |
+| 指令 | 本机检测说话与停顿，将检测到的语音片段送至服务器 CPU 上的 Paraformer 识别，可能包含环境人声。“帮我…”提出操作，“看看…”只读问答，“监测…”设置观察目标。操作指令和截图发给模型。 |
 | 对话 | 单独连接 MiniCPM-o 双向语音。启用时麦克风声音发往服务器，建议佩戴耳机。对话不会向桌面发送命令，也不会自动读屏。再点一次挂断。切换到指令会结束对话。 |
 | 执行或定位 | 执行面板中已写好的指令。自主模式每轮最多 10 步、16 次规划、90 秒。未勾选时逐步确认。 |
 | 核对 | 展开面板查看黄色落点、动作、待输入内容，确认一次或取消。敏感操作需要在本机确认。 |
@@ -39,8 +41,9 @@
 | Qwen4-35B-A3B / Strata | 18080 | 8080 | 看一眼、目标理解、规划、复查 |
 | MiniCPM-o 4.5 Q8 | 18722 | 18722 | 全双工语音对话 |
 | GUI-Owl 1.5 8B Q8 | 18723 | 18723 | 监测、核对点击和输入位置 |
+| Paraformer（CPU）| 18724 | 18724 | 普通话指令转写，仅在开启指令时使用 |
 
-启动脚本只把这三个端口转发到 Windows 回环地址。它用 `nemo_known_hosts` 校验服务器公开的 ED25519 主机密钥，指纹为 `SHA256:LlwwBRmZCZUKD7EJuAb63+IXeEulboptJiIOlC3gNq4`。若主机密钥不符，先在服务器上核实，不要关闭校验。两个辅助服务无需另开 FRP，也不要将它们直接暴露在公网。转发不负责拉起远端模型，服务器重启后需确认三个服务仍在运行。
+启动脚本只把这四个端口转发到 Windows 回环地址。它用 `nemo_known_hosts` 校验服务器公开的 ED25519 主机密钥，指纹为 `SHA256:LlwwBRmZCZUKD7EJuAb63+IXeEulboptJiIOlC3gNq4`。若主机密钥不符，先在服务器上核实，不要关闭校验。辅助服务无需另开 FRP，也不要将它们直接暴露在公网。转发不负责拉起远端模型，服务器重启后需确认四个服务仍在运行。转写不可用时可以直接输入文字。紧急停止请按 F8，语音停止需要网络。
 
 只想使用模型 API 时，保留 SSH 窗口，将兼容 OpenAI 的客户端指向 `http://127.0.0.1:18080/v1`，填写 Strata 密钥。想用独立 HTTPS 视觉接口时取消勾选三模型，输入可信的 HTTPS 地址和密钥，此时观察和定位由单模型处理，远程对话关闭。仅本机回环地址允许 HTTP。客户端不会写入密钥、录音、截图或任务记录，模型端可能保留日志或缓存。
 
@@ -52,17 +55,16 @@
 
 ## 开发与复现
 
-源码版需要官方 CPython 3.12 x64 和 Python Launcher。双击同一个 CMD，首次会安装独立环境和校验语音模型。如需手动运行，在项目根目录执行下列命令。
+源码版需要官方 CPython 3.12 x64 和 Python Launcher。双击同一个 CMD，首次会安装独立运行环境。如需手动运行，在项目根目录执行下列命令。
 
 ```powershell
 py -3.12 -m venv .venv-desktop
 .\.venv-desktop\Scripts\python.exe -m pip install --only-binary=:all: -r requirements\desktop.lock
-.\.venv-desktop\Scripts\python.exe -m flowlive.desktop.prepare
 .\.venv-desktop\Scripts\python.exe -m flowlive.desktop
 ```
 
-可用环境变量 `FLOWLIVE_DESKTOP_API` 设置默认地址。可选的 `FLOWLIVE_DESKTOP_KEY` 只用于预填，建议直接在客户端中输入。模型默认目录为 `models/paraformer-zh`，准备命令按固定版本下载并校验文件。普通网关不导入桌面依赖。
+可用环境变量 `FLOWLIVE_DESKTOP_API` 设置默认地址。可选的 `FLOWLIVE_DESKTOP_KEY` 只用于预填，建议直接在客户端中输入。普通网关不导入桌面依赖。
 
 服务端需提供 `GET /v1/models` 与 `POST /v1/chat/completions`，支持 PNG data URL 和结构化 JSON。优先选择模型列表中第一个未明确排除图片输入的模型。在测试机运行 `python -m pytest -q tests/test_desktop.py tests/test_desktop_ui.py tests/test_desktop_models.py` 验证虚拟时钟、乱序、暂停和界面交互。界面用例需要 PySide6，未安装时跳过。测试不会操作真实桌面。
 
-客户端使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和 [Paraformer 中文 INT8](https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14/tree/def027084691107096b5ebba69785756d63de6c5)（Apache-2.0）。桌面任务循环参考 [openSkydive](https://github.com/ThinkFlowLab/openSkydive/tree/022927e9a954f45b87872b8f28349d48902629bf) 的运行、修订和授权机制，独立实现。Windows 输入采用 Win32 PrintWindow 和 SendInput，界面使用 PySide6。
+桌面任务循环参考 [openSkydive](https://github.com/ThinkFlowLab/openSkydive/tree/022927e9a954f45b87872b8f28349d48902629bf) 的运行、修订和授权机制，独立实现。Windows 输入采用 Win32 PrintWindow 和 SendInput，界面使用 PySide6。
