@@ -1,0 +1,30 @@
+name: Stage Flowdive v0.2.0 Windows release
+on:
+  push:
+    branches: ['release/windows-v0.2.0-32bc98ea']
+    paths: ['release/manifest.json', '.github/workflows/stage-v02.yml']
+permissions:
+  contents: write
+jobs:
+  attach:
+    if: github.repository == 'NEMOyota/Flowdive' && github.actor == 'NEMOyota' && github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Reproduce the tested archive from pinned public dependencies
+        run: /usr/bin/python3 -I release/assemble.py
+      - name: Check both archives and upload to the private release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp release/{Flowdive-Desktop-source.zip,SHA256SUMS.txt} .
+          echo 'c9265121dd0e94f1e0932dc15500c39c643212f33eaae097bff1cb18a253d957  SHA256SUMS.txt' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          test "$(gh api repos/NEMOyota/Flowdive --jq '.private')" = true
+          gh api repos/NEMOyota/Flowdive/releases/490360113 --jq '[.tag_name,.draft,.target_commitish]|@tsv' | grep -Fx $'v0.2.0\ttrue\t95f070907a0c59b15f6d3b419859196d39e1828e'
+          test "$(gh api repos/NEMOyota/Flowdive/git/ref/tags/v0.2.0 --jq '.object.sha')" = '95f070907a0c59b15f6d3b419859196d39e1828e'
+          gh release upload v0.2.0 --repo NEMOyota/Flowdive Flowdive-Windows-x64.zip Flowdive-Desktop-source.zip SHA256SUMS.txt
