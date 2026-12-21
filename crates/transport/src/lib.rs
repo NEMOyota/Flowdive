@@ -1,0 +1,280 @@
+//! No listening ports. The four legacy loopback endpoints are SSH direct-tcpip destinations.
+use flow_core::wire::{self, Service};
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use russh::{
+    client,
+    keys::{Algorithm, HashAlg, PublicKeyOrCertificate},
+};
+use russh_sftp::client::SftpSession;
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+use tokio::{io::AsyncReadExt, time::timeout};
+use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+use zeroize::Zeroizing;
+
+pub const DEFAULT_PORT: u16 = 53837;
+pub const KEY_PATH: &str = ".config/strata/8080.key";
+pub const PIN: &str = match option_env!("FLOWDIVE_HOST_PIN") {
+    Some(v) if !v.is_empty() => v,
+    _ => "SHA256:LlwwBRmZCZUKD7EJuAb63+IXeEulboptJiIOlC3gNq4",
+};
+pub fn endpoint() -> Option<&'static str> {
+    option_env!("FLOWDIVE_SSH_HOST").filter(|s| valid_dns(s))
+}
+fn valid_dns(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+pub fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+struct Verify;
+impl client::Handler for Verify {
+    type Error = russh::Error;
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(
+            matches!(key, PublicKeyOrCertificate::PublicKey{key,..} if key.algorithm()==Algorithm::Ed25519 && key.fingerprint(HashAlg::Sha256).to_string()==PIN),
+        )
+    }
+}
+type Outcome<T> = Result<T, &'static str>;
+type Pipe = russh::ChannelStream<client::Msg>;
+pub type Duplex = WebSocketStream<Pipe>;
+pub struct Connection {
+    ssh: client::Handle<Verify>,
+    key: Zeroizing<String>,
+    pub models: [Option<String>; 2],
+    pub healthy: [bool; 4],
+}
+fn parse_key(raw: &[u8]) -> Outcome<Zeroizing<String>> {
+    let clean = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    if !(1..=1024).contains(&clean.len()) || !clean.iter().all(u8::is_ascii_graphic) {
+        return Err("密钥格式不正确");
+    }
+    Ok(Zeroizing::new(String::from_utf8_lossy(clean).into_owned()))
+}
+async fn get_key(ssh: &client::Handle<Verify>) -> Outcome<Zeroizing<String>> {
+    let channel = ssh
+        .channel_open_session()
+        .await
+        .map_err(|_| "无法打开 SFTP")?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|_| "SFTP 不可用")?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .map_err(|_| "无法连接 SFTP")?;
+    let file = sftp.open(KEY_PATH).await.map_err(|_| "无法读取服务密钥")?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(1027));
+    file.take(1027)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| "密钥读取中断")?;
+    parse_key(&buf)
+}
+impl Connection {
+    pub async fn login(user: String, password: Zeroizing<String>) -> Outcome<Self> {
+        let host = endpoint().ok_or("此构建未配置服务器地址")?;
+        if !valid_user(&user) || password.is_empty() {
+            return Err("请输入有效的用户名和密码");
+        }
+        let conf = client::Config {
+            keepalive_interval: Some(Duration::from_secs(10)),
+            keepalive_max: 3,
+            ..Default::default()
+        };
+        let mut ssh = timeout(
+            Duration::from_secs(20),
+            client::connect(Arc::new(conf), (host, DEFAULT_PORT), Verify),
+        )
+        .await
+        .map_err(|_| "连接超时")?
+        .map_err(|_| "SSH 连接或主机身份校验失败")?;
+        let ok = timeout(
+            Duration::from_secs(12),
+            ssh.authenticate_password(user, password.as_str()),
+        )
+        .await
+        .map_err(|_| "认证超时")?
+        .map_err(|_| "认证失败")?;
+        drop(password);
+        if !ok.success() {
+            return Err("用户名或密码错误");
+        }
+        let key = timeout(Duration::from_secs(12), get_key(&ssh))
+            .await
+            .map_err(|_| "SFTP 超时")??;
+        let mut c = Self {
+            ssh,
+            key,
+            models: [None, None],
+            healthy: [false; 4],
+        };
+        let (a, b, d, e) = tokio::join!(
+            c.health(Service::Planner),
+            c.health(Service::Companion),
+            c.health(Service::Owl),
+            c.health(Service::Transcript)
+        );
+        c.healthy = [a.is_some(), b.is_some(), d.is_some(), e.is_some()];
+        c.models = [a, d];
+        Ok(c)
+    }
+    pub fn alive(&self) -> bool {
+        !self.ssh.is_closed()
+    }
+    async fn pipe(&self, s: Service) -> Outcome<Pipe> {
+        self.ssh
+            .channel_open_direct_tcpip("127.0.0.1", s.ports().1.into(), "127.0.0.1", 0)
+            .await
+            .map(|c| c.into_stream())
+            .map_err(|_| "服务通道不可用")
+    }
+    async fn health(&self, s: Service) -> Option<String> {
+        let v = timeout(Duration::from_secs(6), self.request(s, s.health(), None))
+            .await
+            .ok()?
+            .ok()?;
+        match s {
+            Service::Planner | Service::Owl => v["data"][0]["id"]
+                .as_str()
+                .filter(|x| !x.is_empty())
+                .map(str::to_string),
+            _ => (v["status"] == "ok").then(String::new),
+        }
+    }
+    async fn request(&self, s: Service, path: &str, body: Option<Vec<u8>>) -> Outcome<Value> {
+        let pipe = self.pipe(s).await?;
+        let (mut tx, conn) = http1::handshake(TokioIo::new(pipe))
+            .await
+            .map_err(|_| "HTTP 握手失败")?;
+        // The driver is scoped to this future: cancelling the task also drops the SSH channel.
+        let mut req = Request::builder()
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header("Host", format!("127.0.0.1:{}", s.ports().1))
+            .header("Connection", "close");
+        if s == Service::Planner {
+            req = req.header("Authorization", format!("Bearer {}", self.key.as_str()))
+        }
+        if let Some(ref bytes) = body {
+            req = req.header("Content-Length", bytes.len()).header(
+                "Content-Type",
+                if s == Service::Transcript {
+                    "application/vnd.flowdive.ima-adpcm"
+                } else {
+                    "application/json"
+                },
+            );
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(|_| "请求无效")?;
+        let exchange = async {
+            let response = tx.send_request(req).await.map_err(|_| "服务暂不可用")?;
+            if response.status() != 200 {
+                return Err("服务拒绝请求");
+            }
+            let data = Limited::new(response.into_body(), 1024 * 1024)
+                .collect()
+                .await
+                .map_err(|_| "响应无效")?
+                .to_bytes();
+            serde_json::from_slice(&data).map_err(|_| "无法解析响应")
+        };
+        tokio::pin!(exchange);
+        tokio::select! {biased;r=&mut exchange=>r,_=conn=>exchange.await}
+    }
+    pub async fn vision(&self, jpeg: &[u8], question: Option<&str>) -> Outcome<String> {
+        let (s, index) = if question.is_some() {
+            (Service::Planner, 0)
+        } else {
+            (Service::Owl, 1)
+        };
+        let model = self.models[index].as_deref().ok_or("视觉服务未就绪")?;
+        let body = wire::vision(model, jpeg, question).to_string().into_bytes();
+        let v = timeout(
+            Duration::from_secs(20),
+            self.request(s, "/v1/chat/completions", Some(body)),
+        )
+        .await
+        .map_err(|_| "观察超时")??;
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.chars().take(320).collect())
+            .ok_or("未返回观察结果")
+    }
+    pub async fn transcribe(&self, pcm: &[i16]) -> Outcome<String> {
+        let buf = flow_core::audio::ima(pcm).ok_or("音频超出范围")?;
+        let v = timeout(
+            Duration::from_secs(10),
+            self.request(Service::Transcript, "/v1/transcribe", Some(buf)),
+        )
+        .await
+        .map_err(|_| "转写超时")??;
+        v["text"]
+            .as_str()
+            .filter(|s| s.len() <= 4096)
+            .map(str::to_string)
+            .ok_or("转写无效")
+    }
+    pub async fn duplex(&self) -> Outcome<Duplex> {
+        let pipe = self.pipe(Service::Companion).await?;
+        let (mut ws, _) = client_async("ws://127.0.0.1:18722/backend", pipe)
+            .await
+            .map_err(|_| "语音握手失败")?;
+        ws.send(Message::text(wire::init().to_string()))
+            .await
+            .map_err(|_| "语音服务不可用")?;
+        let reply = ws.next().await.and_then(Result::ok).ok_or("语音会话忙")?;
+        let value: Value =
+            serde_json::from_slice(&reply.into_data()).map_err(|_| "语音协议错误")?;
+        if value["type"] != "session.created" {
+            return Err("语音未就绪");
+        }
+        Ok(ws)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_untrusted_destinations() {
+        for host in ["", "https://invalid", "a:22", "a@b", "a b", "x\n", "a..b"] {
+            assert!(!valid_dns(host))
+        }
+        assert!(valid_dns("example.invalid"));
+    }
+    #[test]
+    fn sftp_file_is_one_bounded_line() {
+        assert!(parse_key(b"").is_err());
+        assert!(parse_key(b"x\r\ny").is_err());
+        assert!(parse_key(&[65; 1025]).is_err());
+        assert!(parse_key(b"abc\r\n").is_ok());
+    }
+    #[test]
+    fn invalid_accounts() {
+        for user in ["", "abc/def", "-x\n", "user@host"] {
+            assert!(!valid_user(user))
+        }
+    }
+}

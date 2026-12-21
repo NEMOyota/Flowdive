@@ -1,0 +1,17 @@
+/target/
+**/dist/
+**/node_modules/
+**/gen/schemas/
+.env*
+*.pem
+*.key
+*.pfx
+*.wav
+*.mp3
+*.mp4
+*.zip
+*.log
+*.onnx
+*.gguf
+*.exe
+*.pdb

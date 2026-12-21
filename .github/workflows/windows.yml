@@ -1,0 +1,78 @@
+name: Windows portable verification
+on:
+  push:
+    branches: [next/windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Review tracked files
+        run: |
+          node scripts/check.mjs self-test
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/check.mjs source
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: rust-downloads-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: npm ci --no-audit --no-fund
+        working-directory: apps/desktop
+      - run: npm test
+        working-directory: apps/desktop
+      - run: npm run build
+        working-directory: apps/desktop
+      - run: cargo fmt --all --check
+      - run: cargo test --locked
+      - name: Compile Windows MSVC client
+        env:
+          FLOWDIVE_SSH_HOST: ${{ vars.FLOWDIVE_SSH_HOST }}
+          FLOWDIVE_HOST_PIN: ${{ vars.FLOWDIVE_HOST_PIN }}
+        run: cargo build --locked --release -p flowdive
+      - name: Verify and package only the application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path portable,artifacts | Out-Null
+          Copy-Item target/release/flowdive.exe portable/Flowdive.exe
+          node scripts/check.mjs portable portable
+          if ($LASTEXITCODE) { exit 1 }
+          $zip = 'artifacts/Flowdive-Windows-x64-phase0.zip'
+          Compress-Archive -Path portable/Flowdive.exe -DestinationPath $zip -CompressionLevel Optimal
+          if ((Get-Item $zip).Length -gt 30MB) { throw 'Portable ZIP > 30 MiB' }
+          Expand-Archive -Path $zip -DestinationPath verified
+          node scripts/check.mjs portable verified
+          if ($LASTEXITCODE) { exit 1 }
+          if ((Get-FileHash portable/Flowdive.exe).Hash -ne (Get-FileHash verified/Flowdive.exe).Hash) { throw 'Artifact mismatch' }
+          "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Flowdive-Windows-x64-phase0
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0

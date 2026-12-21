@@ -1,0 +1,18 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(windows)]
+mod bar;
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+mod shell;
+#[cfg(windows)]
+mod speech;
+#[cfg(windows)]
+mod vault;
+
+fn main() {
+    #[cfg(windows)]
+    shell::launch();
+    #[cfg(not(windows))]
+    eprintln!("Flowdive requires Windows 10/11 x64");
+}

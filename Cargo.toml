@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/transport", "apps/desktop/src-tauri"]
+default-members = ["crates/core", "crates/transport"]
+
+[workspace.package]
+version = "0.3.0-alpha.0"
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.dependencies]
+flow-core = {path="crates/core"}
+flow-transport = {path="crates/transport"}
+tokio = {version="1", features=["rt-multi-thread","sync","time","macros","io-util","net"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+base64 = "0.22"
+zeroize = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 8
+opt-level = "s"
