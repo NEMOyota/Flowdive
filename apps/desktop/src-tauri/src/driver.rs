@@ -36,6 +36,7 @@ struct Task<'a> {
     serial: u64,
     original: String,
     voice: bool,
+    require_review: bool,
     context: String,
 }
 impl Task<'_> {
@@ -139,7 +140,9 @@ impl Task<'_> {
         }
         let (local, edit) = geo.inspect(step, points[0])?;
         let mut risk = step.risk(&self.original, &local, edit);
-        if self.voice && risk == Risk::Ordinary && self.app.lock().diag.aec {
+        if risk == Risk::Ordinary
+            && (self.require_review || (self.voice && self.app.lock().diag.aec))
+        {
             risk = Risk::Unknown
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -219,6 +222,7 @@ impl Task<'_> {
             self.app
                 .lock()
                 .notice(format!("规划第 {} 步", budget.steps + 1));
+            let task = self.app.lock().memory.query(&task);
             let raw = self
                 .link
                 .infer(Service::Planner, &frame.jpeg, PLAN, &task, 256)
@@ -247,15 +251,41 @@ impl Task<'_> {
                 return Err("检测到重复步骤，已停止");
             }
             budget.call()?; // reserve the mandatory post-action verification
-            self.execute(&frame, &next).await?;
+            // Keep only semantic targets. No screen points, typed payloads or confirmation receipts.
+            let description = format!("{} {}", next.kind.name(), next.target);
+            self.app.lock().memory.pending(self.stamp, &description);
+            let executed = self.execute(&frame, &next).await;
+            self.app.lock().memory.result(
+                self.stamp,
+                &description,
+                executed
+                    .as_ref()
+                    .map_or_else(|e| *e, |_| "已派发，效果待核实"),
+            );
+            executed?;
             let after = self.app.lock().clock.stamp().ms;
             self.app.lock().notice("已操作 · 正在复查");
             frame = self.fresh(after + 280).await?;
+            let question = self
+                .app
+                .lock()
+                .memory
+                .query(&format!("核实刚才的动作 {}", next.summary()));
             let check = self
                 .link
-                .infer(Service::Planner, &frame.jpeg, VERIFY, &next.summary(), 64)
+                .infer(Service::Planner, &frame.jpeg, VERIFY, &question, 64)
                 .await?;
-            if !verified(&check) {
+            let ok = verified(&check);
+            self.app.lock().memory.result(
+                self.stamp,
+                &description,
+                if ok {
+                    "已复查通过"
+                } else {
+                    "未能证实效果"
+                },
+            );
+            if !ok {
                 return Err("未能证实操作效果，已停止");
             }
             seen.push(next.summary());
@@ -270,7 +300,7 @@ pub async fn handle(
     stamp: Stamp,
     serial: u64,
 ) -> bool {
-    let (original, voice, context) = {
+    let (original, voice, context, require_review) = {
         let mut i = app.lock();
         let Some((original, voice)) = i.clock.inputs().find_map(|(s, e)| match e {
             Event::Transcript(t) if *s == stamp => Some((t.clone(), true)),
@@ -279,16 +309,28 @@ pub async fn handle(
         }) else {
             return false;
         };
-        if !i.automation || !requested(&original) {
+        let correction = i.memory.continuation(&original);
+        if !i.automation || (!requested(&original) && !correction) {
             return false;
         }
         if serial != input::serial() || !i.hotkey || !i.raw || !i.clock.authorize(stamp) {
             i.notice(STALE);
             return true;
         }
+        // References and corrections get one-step confirmation even for trusted edit controls.
+        let require_review = correction
+            || ["第", "刚才", "上文", "搜索"]
+                .iter()
+                .any(|p| original.contains(p));
+        i.memory.begin(stamp, &original);
         i.busy = true;
         app.priority.notify_one();
-        (original, voice, i.clock.question(stamp).unwrap_or_default())
+        (
+            original,
+            voice,
+            i.clock.question(stamp).unwrap_or_default(),
+            require_review,
+        )
     };
     let mut task = Task {
         app,
@@ -298,6 +340,7 @@ pub async fn handle(
         serial,
         original,
         voice,
+        require_review,
         context,
     };
     let result = tokio::select! {
@@ -308,13 +351,15 @@ pub async fn handle(
     };
     let mut i = app.lock();
     if i.clock.active(stamp) {
+        let outcome = match result {
+            Ok(s) | Err(s) => s,
+        };
+        i.memory.finish(stamp, outcome);
         i.busy = false;
         i.clear_review();
         if i.clock.current(stamp) {
             i.clock.invalidate();
-            i.notice(match result {
-                Ok(s) | Err(s) => s,
-            })
+            i.notice(outcome)
         }
     }
     true

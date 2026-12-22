@@ -48,7 +48,7 @@ jobs:
         working-directory: apps/desktop
       - run: cargo fmt --all --check
       - run: cargo test --locked
-      - run: cargo test --locked -p flowdive --test simulation
+      - run: cargo test --locked -p flowdive --tests
       - name: Compile Windows MSVC client
         env:
           FLOWDIVE_HOST_PIN: ${{ vars.FLOWDIVE_HOST_PIN }}
@@ -61,7 +61,7 @@ jobs:
           Copy-Item target/release/flowdive.exe portable/Flowdive.exe
           node scripts/check.mjs portable portable
           if ($LASTEXITCODE) { exit 1 }
-          $zip = 'artifacts/Flowdive-Windows-x64-alpha1.zip'
+          $zip = 'artifacts/Flowdive-Windows-x64-alpha2.zip'
           Compress-Archive -Path portable/Flowdive.exe -DestinationPath $zip -CompressionLevel Optimal
           if ((Get-Item $zip).Length -gt 30MB) { throw 'Portable ZIP > 30 MiB' }
           Expand-Archive -Path $zip -DestinationPath verified
@@ -71,7 +71,7 @@ jobs:
           "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: Flowdive-Windows-x64-alpha1
+          name: Flowdive-Windows-x64-alpha2
           path: artifacts/*
           if-no-files-found: error
           retention-days: 5

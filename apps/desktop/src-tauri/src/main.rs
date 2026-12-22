@@ -20,3 +20,6 @@ fn main() {
 mod driver;
 #[cfg(windows)]
 mod native_input;
+
+#[cfg(windows)]
+mod companion;

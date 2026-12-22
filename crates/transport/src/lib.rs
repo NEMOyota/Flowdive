@@ -279,22 +279,28 @@ impl Connection {
             .map(str::to_string)
             .ok_or("转写无效")
     }
-    pub async fn duplex(&self) -> Outcome<Duplex> {
+    pub async fn duplex(&self, snapshot: &str) -> Outcome<(Duplex, Value)> {
         let pipe = self.pipe(Service::Companion).await?;
-        let (mut ws, _) = client_async("ws://127.0.0.1:18722/backend", pipe)
-            .await
-            .map_err(|_| "语音握手失败")?;
-        ws.send(Message::text(wire::init().to_string()))
-            .await
-            .map_err(|_| "语音服务不可用")?;
-        let reply = ws.next().await.and_then(Result::ok).ok_or("语音会话忙")?;
-        let value: Value =
-            serde_json::from_slice(&reply.into_data()).map_err(|_| "语音协议错误")?;
-        if value["type"] != "session.created" {
-            return Err("语音未就绪");
-        }
-        Ok(ws)
+        open_duplex(pipe, snapshot).await
     }
+}
+/// Shared handshake over an SSH channel or an in-memory protocol fixture.
+pub async fn open_duplex<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    pipe: S,
+    snapshot: &str,
+) -> Outcome<(WebSocketStream<S>, Value)> {
+    let (mut ws, _) = client_async("ws://127.0.0.1:18722/backend", pipe)
+        .await
+        .map_err(|_| "语音握手失败")?;
+    ws.send(Message::text(wire::init_with(snapshot).to_string()))
+        .await
+        .map_err(|_| "语音服务不可用")?;
+    let reply = ws.next().await.and_then(Result::ok).ok_or("语音会话忙")?;
+    let value: Value = serde_json::from_slice(&reply.into_data()).map_err(|_| "语音协议错误")?;
+    if value["type"] != "session.created" {
+        return Err("语音未就绪");
+    }
+    Ok((ws, value))
 }
 #[cfg(test)]
 mod tests {

@@ -278,9 +278,9 @@ fn capture(
             }
             let bytes =
                 std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h - 1) + 4 * w);
-            let div = w.max(h).max(960);
-            let sw = (w * 960 / div).max(1);
-            let sh = (h * 960 / div).max(1);
+            let div = w.max(h).max(1280);
+            let sw = (w * 1280 / div).max(1);
+            let sh = (h * 1280 / div).max(1);
             let mut rgb = Vec::with_capacity(sw * sh * 3);
             let mut key = Vec::new();
             for y in 0..sh {
@@ -295,10 +295,7 @@ fn capture(
                 }
             }
             ctx.Unmap(dst, 0);
-            let mut jpeg = Vec::new();
-            jpeg_encoder::Encoder::new(&mut jpeg, 82)
-                .encode(&rgb, sw as u16, sh as u16, jpeg_encoder::ColorType::Rgb)
-                .map_err(|_| E_FAIL)?;
+            let jpeg = flow_core::live::jpeg(&rgb, (sw, sh), (960, 960), 82).ok_or(E_FAIL)?;
             if live() {
                 tx.send_replace(Some(Frame {
                     jpeg: Arc::new(jpeg),

@@ -1,6 +1,21 @@
 export type Scene = "auto" | "headset" | "speaker";
-export type Tab = "control" | "settings" | "sources" | "history" | "type";
+export type Tab = "memory" | "control" | "settings" | "sources" | "history" | "type";
+export type Metrics = {
+  session_id: string;
+  connected: boolean;
+  kv_cache_length: number | null;
+  vision_tokens: number | null;
+  vision_slices: number | null;
+  audio_queued: number;
+  audio_dropped_chunks: number;
+  reconnects: number;
+  last_reconnect_reason: string;
+};
 export type View = {
+  metrics: Metrics;
+  memory_id: number;
+  goal: string;
+  turns: number;
   mode: "Waiting" | "Flow";
   mic: boolean;
   replies: boolean;
@@ -27,6 +42,20 @@ export type View = {
   };
 };
 export const blank: View = {
+  memory_id: 0,
+  turns: 0,
+  goal: "",
+  metrics: {
+    session_id: "",
+    connected: false,
+    kv_cache_length: null,
+    vision_tokens: null,
+    vision_slices: null,
+    audio_queued: 0,
+    audio_dropped_chunks: 0,
+    reconnects: 0,
+    last_reconnect_reason: "",
+  },
   mode: "Waiting",
   mic: false,
   replies: true,
@@ -63,6 +92,7 @@ export const tabs: Tab[] = [
   "settings",
   "sources",
   "control",
+  "memory",
   "history",
   "type",
 ];
@@ -82,11 +112,20 @@ export function audioStatus(v: View) {
   const d = v.diag;
   if (d.scene === "auto") return "正在初始化音频…";
   const name = d.scene === "headset" ? "耳机" : "外放";
-  if (!v.replies) return name + " · 静音操作 · 仅转写";
+  if (!v.replies) return name + " · 静音操作 · 仅转写指令，语音陪看保持监听";
   if (!d.aec) return name + " · AEC 关闭";
   return [
     "外放 · AEC 已开启",
     d.reference ? "参考 " + d.delay_ms + " ms" : "等待播放",
     d.double_talk ? "双讲打断" : d.suppressed ? "回声抑制" : "监听中",
   ].join(" · ");
+}
+
+export function usage(m: Metrics) {
+  const length = m.kv_cache_length;
+  return {
+    text: length == null ? "等待读数" : length + " / 8192",
+    percent: length == null ? null : Math.round((length / 8192) * 100),
+    high: length != null && length >= 6200,
+  };
 }

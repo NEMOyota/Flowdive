@@ -14,6 +14,7 @@ import {
   KeyRound,
   LoaderCircle,
   Monitor,
+  Layers3,
   PanelsTopLeft,
   Power,
   Server,
@@ -34,6 +35,7 @@ import {
   type Tab,
   type Scene,
   audioStatus,
+  usage,
   type View,
 } from "./state";
 import "./style.css";
@@ -42,6 +44,7 @@ const panels: [Tab, string, LucideIcon][] = [
   ["settings", "连接", Settings2],
   ["sources", "画面", Monitor],
   ["control", "控制", SlidersHorizontal],
+  ["memory", "记忆", Layers3],
   ["history", "动态", Clock3],
   ["type", "文字", Keyboard],
 ];
@@ -134,6 +137,8 @@ function App() {
     });
     if (connected) close();
   }
+  const m = v.metrics;
+  const kv = usage(m);
   const quit = (
     <button
       type="button"
@@ -173,7 +178,7 @@ function App() {
           <X size={18} />
         </button>
       </header>
-      <nav className="grid grid-cols-5 gap-1">
+      <nav className="grid grid-cols-6 gap-1">
         {panels.map(([t, name, Icon]) => (
           <button
             key={t}
@@ -422,6 +427,47 @@ function App() {
             </div>
           </>
         )}
+        {tab === "memory" && (
+          <div className="memory">
+            <div className="flex items-center justify-between">
+              <h2>会话与记忆</h2>
+              <span className={"state " + (m.connected ? "live" : "")}>
+                <i />
+                {m.connected ? (v.mic ? "语音已连接" : "麦克风暂停") : v.mic ? "连接中" : "未连接"}
+              </span>
+            </div>
+            <div className="context">
+              <div className="flex justify-between">
+                <strong>MiniCPM 上下文</strong>
+                <span>{kv.text}{kv.percent != null && " · " + kv.percent + "%"}</span>
+              </div>
+              <progress aria-label="上下文占用" data-high={kv.high}
+                max={8192} value={m.kv_cache_length ?? 0} />
+              <div className="flex justify-between">
+                <span>最近画面 {m.vision_tokens ?? "—"} tokens · {m.vision_slices ?? "—"} 切片</span>
+                <span>{kv.high ? "等待空闲换窗" : "换窗阈值 6200"}</span>
+              </div>
+            </div>
+            <dl>
+              <dt>Session ID</dt><dd title={m.session_id}>{m.session_id || "—"}</dd>
+              <dt>语音队列</dt>
+              <dd className={m.audio_dropped_chunks ? "loss" : ""}>
+                {m.audio_queued} / 8 块 · 累计丢弃 {m.audio_dropped_chunks} 块
+              </dd>
+              <dt>重连次数</dt>
+              <dd>{m.reconnects} 次 · {m.last_reconnect_reason || "暂无重连"}</dd>
+              <dt>本机记忆</dt>
+              <dd>#{v.memory_id} · 最近 {v.turns} / 10 轮</dd>
+              <dt>当前目标</dt><dd className="goal">{v.goal || "等待明确任务"}</dd>
+            </dl>
+            <button type="button" className="new-task"
+              disabled={!native || busy || v.mode !== "Flow"}
+              onClick={() => { edit(""); void run("control", { action: "clear_memory" }); }}>
+              新任务 / 清空记忆
+            </button>
+            <small>清空会中止操作并重置语音会话。重连会发送简短摘要，服务端可能记录内容，请勿口述或输入凭据。</small>
+          </div>
+        )}
         {tab === "sources" && (
           <>
             <h2>共享画面</h2>
@@ -521,7 +567,7 @@ function App() {
       <footer className="flex items-center gap-1.5">
         <ShieldCheck size={14} />
         {v.automation ? "需明确指令" : "只读观察"} <span>·</span> F8 急停
-        <span className="ml-auto">v0.3.0 α1</span>
+        <span className="ml-auto">v0.3.0 α2</span>
       </footer>
     </main>
   );

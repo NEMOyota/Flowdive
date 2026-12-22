@@ -1105,17 +1105,19 @@ dependencies = [
 
 [[package]]
 name = "flow-core"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "aec3",
  "base64 0.22.1",
+ "jpeg-encoder",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "flow-transport"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "flow-core",
@@ -1134,19 +1136,19 @@ dependencies = [
 
 [[package]]
 name = "flowdive"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "cpal",
  "flow-core",
  "flow-transport",
  "futures-util",
- "jpeg-encoder",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
+ "tokio-tungstenite",
  "windows 0.61.3",
  "zeroize",
 ]

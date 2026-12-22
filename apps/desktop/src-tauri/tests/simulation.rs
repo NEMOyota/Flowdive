@@ -70,6 +70,7 @@ mod bar {
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Pass,
+    FollowUp,
     Deny,
     Changed,
     Disagree,
@@ -93,6 +94,7 @@ mod shell {
     }
     pub struct Inner {
         pub clock: Timeline,
+        pub memory: flow_core::session::SessionManager,
         pub automation: bool,
         pub hotkey: bool,
         pub raw: bool,
@@ -120,9 +122,29 @@ mod shell {
             s: Service,
             image: &[u8],
             role: &str,
-            _: &str,
+            prompt: &str,
             _: u32,
         ) -> Result<String> {
+            if s == Service::Planner {
+                assert!(prompt.contains("screen_trajectory"));
+                if self.case == Case::FollowUp {
+                    for item in [
+                        "按第二个帮我打开",
+                        "第二个是练习按钮",
+                        "比较两个方案",
+                        "Paraformer",
+                    ] {
+                        assert!(prompt.contains(item));
+                    }
+                } else {
+                    assert!(prompt.contains("点击练习按钮"));
+                }
+                if role == VERIFY {
+                    assert!(prompt.contains("已派发，效果待核实"))
+                }
+            } else {
+                assert!(!prompt.contains("screen_trajectory"))
+            }
             let mut calls = self.calls.lock().unwrap();
             calls.push(s);
             match role {
@@ -157,10 +179,25 @@ async fn exercise(case: Case) {
     let mut clock = Timeline::default();
     assert!(clock.start(true, true));
     clock.microphone(true);
-    let intent = clock.record(Event::Typed("点击练习按钮".into())).unwrap();
+    let mut memory = flow_core::session::SessionManager::default();
+    let text = if case == Case::FollowUp {
+        let start = clock.record(Event::VoiceStart).unwrap();
+        memory.voice_start(start);
+        clock.record(Event::VoiceEnd);
+        let phrase = "比较两个方案";
+        let heard = clock.record(Event::Transcript(phrase.into())).unwrap();
+        memory.record(heard, flow_core::session::Source::Paraformer, phrase);
+        memory.spoken(heard.utterance, "第一个是帮助，第二个是练习按钮", true);
+        "按第二个帮我打开"
+    } else {
+        "点击练习按钮"
+    };
+    let intent = clock.record(Event::Typed(text.into())).unwrap();
+    memory.record(intent, flow_core::session::Source::Typed, text);
     let app = Arc::new(shell::App {
         inner: Mutex::new(shell::Inner {
             clock,
+            memory,
             automation: case != Case::ReadOnly,
             hotkey: case != Case::NoHotkey,
             raw: true,
@@ -234,9 +271,18 @@ async fn exercise(case: Case) {
     let calls = conn.calls.lock().unwrap();
     use Service::*;
     match case {
-        Case::Pass => {
+        Case::Pass | Case::FollowUp => {
             assert_eq!(*calls, [Planner, Owl, Owl, Planner, Planner]);
             assert!(app.lock().status.contains("复查通过"));
+            assert!(
+                app.lock()
+                    .memory
+                    .ledger
+                    .completed_steps
+                    .back()
+                    .unwrap()
+                    .contains("复查通过")
+            );
         }
         Case::Unverified => assert_eq!(*calls, [Planner, Owl, Owl, Planner]),
         Case::ReadOnly | Case::NoHotkey => assert!(calls.is_empty()),
@@ -245,7 +291,10 @@ async fn exercise(case: Case) {
     }
     assert_eq!(
         SENT.get(),
-        usize::from(matches!(case, Case::Pass | Case::Unverified))
+        usize::from(matches!(
+            case,
+            Case::Pass | Case::FollowUp | Case::Unverified
+        ))
     );
     assert!(!app.lock().clock.armed(intent));
 }
@@ -269,3 +318,7 @@ simulate!(physical_takeover, Human);
 simulate!(emergency_stop, Stop);
 simulate!(speech_freeze, Speak);
 simulate!(postcondition_failure_never_retries, Unverified);
+simulate!(
+    spoken_options_then_confirm_ground_and_check_the_second,
+    FollowUp
+);

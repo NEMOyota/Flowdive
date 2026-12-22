@@ -58,3 +58,18 @@ describe("safety indicators", () => {
     ).toContain("双讲打断");
   });
 });
+
+import { usage } from "./state";
+describe("session diagnostics", () => {
+  it("keeps missing metrics distinct from zero", () => {
+    expect(validTab("memory")).toBe(true);
+    expect(usage(blank.metrics).percent).toBeNull();
+    expect(usage({ ...blank.metrics, kv_cache_length: 0 }).percent).toBe(0);
+  });
+  it("reports the actual high watermark before rounding", () => {
+    expect(usage({ ...blank.metrics, kv_cache_length: 6199 }).high).toBe(false);
+    expect(usage({ ...blank.metrics, kv_cache_length: 6200 })).toEqual({
+      text: "6200 / 8192", percent: 76, high: true,
+    });
+  });
+});

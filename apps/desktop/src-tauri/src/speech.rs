@@ -1,7 +1,8 @@
 use flow_core::echo::{Clean, Diagnostics, Echo, Reference, Scene};
 // cpal uses WASAPI on Windows. One microphone feeds both the local detector and the remote branches.
-use crate::{capture::Frame, shell::App};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::shell::App;
+use flow_core::live::Playback;
+
 use cpal::{
     SampleFormat, Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -9,12 +10,10 @@ use cpal::{
 use flow_core::{
     Event, Stamp,
     audio::{Edge, Vad},
-    wire,
 };
 use flow_transport::Connection;
-use futures_util::{SinkExt, StreamExt};
+
 use std::{
-    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,7 +34,7 @@ fn tick() -> u64 {
         .as_millis() as u64
         + 1
 }
-type Playback = Arc<Mutex<VecDeque<f32>>>;
+
 type AudioResult<T> = Result<T, &'static str>;
 fn mic(tx: mpsc::Sender<[i16; 320]>, fault: Arc<AtomicBool>) -> AudioResult<Stream> {
     let device = cpal::default_host()
@@ -131,108 +130,63 @@ fn speaker(
     stream.play().map_err(|_| "音频输出启动失败")?;
     Ok(stream)
 }
-async fn companion(
-    app: Arc<App>,
-    link: Arc<Connection>,
-    session: u64,
-    video: watch::Receiver<Option<Frame>>,
-    mut audio: watch::Receiver<Vec<i16>>,
-    play: Playback,
-    mute: Arc<AtomicBool>,
-) -> AudioResult<()> {
-    let mut ws = timeout(Duration::from_secs(30), link.duplex())
-        .await
-        .map_err(|_| "语音连接超时")??;
-    if !app.active(session) {
-        return Ok(());
-    }
-    app.lock().notice("实时回答已连接");
-    let mut last = None;
-    loop {
-        tokio::select! {
-         changed=audio.changed()=>{
-          if changed.is_err(){break}
-          let pcm=audio.borrow_and_update().clone();
-          if !app.active(session){break}
-          let current=video.borrow().clone();
-          let image=current.as_ref().filter(|f|last.is_none_or(|ms|f.at.ms>=ms+2000)&&app.lock().clock.stamp().ms.saturating_sub(f.at.ms)<1500);
-          if let Some(f)=image{last=Some(f.at.ms)}
-          let body=wire::append(&pcm,image.map(|f|f.jpeg.as_slice())).ok_or("语音数据无效")?;
-          timeout(Duration::from_secs(2),ws.send(body.to_string().into())).await.map_err(|_|"语音连接积压")?.map_err(|_|"陪看连接中断")?;
-         }
-         result=ws.next()=>{
-          let msg=result.and_then(Result::ok).ok_or("陪看连接中断")?;
-          if !msg.is_text(){continue}
-          let value:serde_json::Value=serde_json::from_slice(&msg.into_data()).map_err(|_|"陪看协议错误")?;
-          let kind=value["kind"].as_str().or(value["type"].as_str()).unwrap_or("");
-          match kind{
-           "audio" if !mute.load(Ordering::Acquire)=>{
-             let raw=value["audio"].as_str().ok_or("音频无效")?;
-             if raw.len()>512000{return Err("音频过长")}
-             let bytes=STANDARD.decode(raw).map_err(|_|"音频无效")?;
-             let mut q=play.lock().unwrap();
-             if q.len()+bytes.len()/4>72000{q.clear();return Err("语音播放积压")}
-             if !mute.load(Ordering::Acquire){
-               for &n in bytes.as_chunks::<4>().0{let f=f32::from_le_bytes(n);if f.is_finite(){q.push_back(f.clamp(-1.,1.))}}
-             }
-           }
-           "interrupted"|"response.cancelled"=>play.lock().unwrap().clear(),
-           "error"|"session.closed"|"session.error"=>return Err("陪看已断开"),
-           _=>{} // Never route model speech, text or captions into the action or transcription path.
-          }
-         }
-        }
-    }
-    let _ = timeout(Duration::from_millis(250), ws.close(None)).await;
-    Ok(())
-}
 pub async fn run(
     app: Arc<App>,
     link: Arc<Connection>,
-    session: u64,
-    video: watch::Receiver<Option<Frame>>,
-    replies: bool,
-    scene: Scene,
+    id: u64,
+    generation: u64,
+    play: Playback,
+    scene: watch::Receiver<Scene>,
 ) {
-    let result = pipeline(&app, link, session, video, replies, scene).await;
-    let mut i = app.lock();
-    if let Err(e) = result
-        && i.clock.stamp().session == session
-    {
-        i.clock.microphone(false);
-        i.notice(e);
+    if let Err(error) = pipeline(&app, link, id, generation, play, scene).await {
+        let mut i = app.lock();
+        if i.memory.id() == id && i.live.generation == generation {
+            i.clock.microphone(false);
+            i.live.microphone(false);
+            i.notice(error);
+        }
     }
 }
 async fn pipeline(
     app: &Arc<App>,
     link: Arc<Connection>,
-    session: u64,
-    video: watch::Receiver<Option<Frame>>,
-    replies: bool,
-    scene: Scene,
+    id: u64,
+    generation: u64,
+    play: Playback,
+    mut scene: watch::Receiver<Scene>,
 ) -> AudioResult<()> {
-    let (tx, mut raw) = mpsc::channel(6);
-    let (clean, mut blocks) = mpsc::channel(4);
+    let (tx, mut raw) = mpsc::channel(12);
+    let (clean, mut blocks) = mpsc::channel(6);
     let reference = Arc::new(Mutex::new(Reference::default()));
     let tap = reference.clone();
     let device = cpal::default_host()
         .default_output_device()
         .and_then(|d| d.name().ok())
         .unwrap_or_default();
-    let active = scene.resolve(&device);
     let worker = std::thread::Builder::new()
         .name("flow-aec".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let mut echo = if active == Scene::Speaker && replies {
-                let Ok(e) = Echo::new() else { return };
-                Some(e)
-            } else {
-                None
-            };
+            let mut echo = None;
+            let mut active = Scene::Auto;
+            let mut quiet_until = 0;
             while let Some(raw) = raw.blocking_recv() {
-                let block = if let Some(e) = &mut echo {
-                    let render = tap.lock().unwrap().take();
+                let next = scene.borrow_and_update().resolve(&device);
+                if next != active {
+                    active = next;
+                    echo = if active == Scene::Speaker {
+                        let Ok(e) = Echo::new() else { return };
+                        Some(e)
+                    } else {
+                        None
+                    };
+                    let prior = LAST_RENDER.load(Ordering::Acquire);
+                    if prior > 0 {
+                        quiet_until = prior + 460
+                    }
+                }
+                let render = tap.lock().unwrap().take();
+                let mut block = if let Some(e) = &mut echo {
                     let Ok(block) = e.process(&render, &raw) else {
                         break;
                     };
@@ -246,6 +200,11 @@ async fn pipeline(
                         },
                     }
                 };
+                // On a scene switch don't promote the previous speaker's acoustic tail to a command.
+                if tick() < quiet_until {
+                    block.samples.fill(0);
+                    block.info.suppressed = true
+                }
                 if clean.blocking_send(block).is_err() {
                     break;
                 }
@@ -253,86 +212,127 @@ async fn pipeline(
         })
         .map_err(|_| "音频处理线程启动失败")?;
     let fault = Arc::new(AtomicBool::new(false));
-    let prior = LAST_RENDER.load(Ordering::Acquire);
-    let quiet_until = if prior == 0 { 0 } else { prior + 460 };
-    let microphone = mic(tx, fault.clone())?;
-    let play = Arc::new(Mutex::new(VecDeque::new()));
-    let mute = Arc::new(AtomicBool::new(false));
-    let (send, rx) = watch::channel(Vec::new());
-    let mut duplex = tokio::task::JoinSet::new();
-    let output = if replies {
-        Some(speaker(play.clone(), fault.clone(), reference)?)
-    } else {
-        None
-    };
-    if replies {
-        app.lock().notice("连接实时回答中");
-        duplex.spawn(companion(
-            app.clone(),
-            link.clone(),
-            session,
-            video,
-            rx,
-            play.clone(),
-            mute.clone(),
-        ));
+    let output = speaker(play.clone(), fault.clone(), reference);
+    if output.is_err() {
+        let mut i = app.lock();
+        if i.memory.id() != id || i.live.generation != generation {
+            return Ok(());
+        }
+        i.clock.replies = false;
+        let scene = i.scene;
+        i.live.configure(false, scene);
+        i.notice("输出设备不可用，已静音");
     }
+    let microphone = mic(tx, fault.clone())?;
     let mut asr = tokio::task::JoinSet::<(Stamp, u64, AudioResult<String>)>::new();
     let mut vad = Vad::default();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(16000);
+    let mut listen = false;
     let mut speaking = None;
     let mut gate = flow_core::echo::NearEnd::default();
     loop {
         tokio::select! {
-         biased;
-         block=blocks.recv()=>{
-           if fault.load(Ordering::Acquire){return Err("音频设备异常，已停止语音")}
-           if !app.active(session){break}
-           let Clean{samples:block,info}=block.ok_or("麦克风或回声消除中断，已停止语音")?;
-           app.lock().diag=info;
-           if tick()<quiet_until{continue}
-           if speaking.is_some(){gate.feed(info,&block)}
-           match vad.feed(&block){
-            Edge::Start=>{
-             gate.start(info);crate::native_input::cancel();
-             mute.store(true,Ordering::Release);play.lock().unwrap().clear();
-             let mut i=app.lock();i.clear_review();speaking=i.clock.record(Event::VoiceStart).map(|stamp|(stamp,crate::native_input::serial()));i.notice("正在听 · 操作冻结");
+            block = blocks.recv() => {
+                if fault.load(Ordering::Acquire) {
+                    return Err("音频设备异常，请重新打开麦克风");
+                }
+                let Clean {
+                    samples: block,
+                    info,
+                } = block.ok_or("麦克风或回声消除中断，已停止语音")?;
+                let mut i = app.lock();
+                if i.memory.id() != id || i.live.generation != generation || !i.clock.mic {
+                    break;
+                }
+                i.diag = info;
+                if speaking.is_some() {
+                    gate.feed(info, &block)
+                }
+                match vad.feed(&block) {
+                    Edge::Start => {
+                        gate.start(info);
+                        crate::native_input::cancel();
+                        i.clear_review();
+                        i.memory.cancel("语音打断，已中止");
+                        if i.live.responding || !play.lock().unwrap().is_empty() {
+                            i.memory.interrupt()
+                        }
+                        i.live.speaking = true;
+                        i.live.responding = false;
+                        i.live.silence();
+                        if let Some(stamp) = i.clock.record(Event::VoiceStart) {
+                            i.memory.voice_start(stamp);
+                            speaking = Some((stamp, crate::native_input::serial()));
+                        }
+                        i.notice("正在听 · 操作冻结");
+                    }
+                    Edge::End(utterance) => {
+                        i.clock.record(Event::VoiceEnd);
+                        i.live.speaking = false;
+                        if let Some((stamp, serial)) = speaking.take()
+                            && gate.allow()
+                        {
+                            if asr.len() < 6 {
+                                let c = link.clone();
+                                asr.spawn(async move { (stamp, serial, c.transcribe(&utterance).await) });
+                                i.live.pending_asr = asr.len();
+                            } else {
+                                i.notice("转写队列已满，未提交指令")
+                            }
+                        } else {
+                            i.notice("语音受干扰，未提交指令")
+                        }
+                    }
+                    Edge::None => {}
+                }
+                if buf.is_empty() {
+                    i.clock.record(Event::Audio);
+                }
+                listen |= i.live.muted;
+                buf.extend_from_slice(&block);
+                if buf.len() == 16000 {
+                    let utterance = i.clock.stamp().utterance;
+                    if !i.live.queue(std::mem::take(&mut buf), utterance, listen) {
+                        i.notice("语音积压 · 已计入丢包");
+                    }
+                    listen = false;
+                }
             }
-            Edge::End(utterance)=>{
-             let mut i=app.lock();i.clock.record(Event::VoiceEnd);mute.store(false,Ordering::Release);
-             if let Some((stamp,id))=speaking.take() && i.clock.same_utterance(stamp) && id==crate::native_input::serial() && gate.allow(){
-              let c=link.clone();asr.abort_all();asr.spawn(async move{(stamp,id,c.transcribe(&utterance).await)});
-             }else{i.notice("语音受干扰或已接管，未提交指令")}
+            Some(done) = asr.join_next() => {
+                let mut i = app.lock();
+                if i.memory.id() != id || i.live.generation != generation {
+                    break;
+                }
+                i.live.pending_asr = asr.len();
+                if let Ok((stamp, serial, result)) = done {
+                    match result {
+                        Ok(text) => {
+                            i.memory.transcript(stamp, &text);
+                            // Late ASR stays in conversation only. Never re-arm a cancelled action.
+                            if serial == crate::native_input::serial()
+                                && i.clock.same_utterance(stamp)
+                                && i.clock.current(stamp)
+                                && i.clock.same_turn(stamp)
+                            {
+                                drop(i);
+                                let _ = app.submit(text, Some((stamp, serial)));
+                            }
+                        }
+                        Err(e) => i.notice(e),
+                    }
+                }
             }
-            Edge::None=>{}
-           }
-           if buf.is_empty(){app.lock().clock.record(Event::Audio);}
-           buf.extend_from_slice(&block);
-           if buf.len()==16000{
-             if !duplex.is_empty(){send.send_replace(std::mem::take(&mut buf));}
-             buf.clear();
-           }
-         }
-         Some(done)=asr.join_next()=>{
-          if let Ok((stamp,id,result))=done && id==crate::native_input::serial(){match result{
-           Ok(text)=>{let _=app.submit(text,Some(stamp));}
-           Err(e)=>app.lock().notice(e)
-          }}
-         }
-         Some(done)=duplex.join_next()=>{
-           play.lock().unwrap().clear();
-           let mut i=app.lock();i.clock.replies=false;
-           i.notice(done.ok().and_then(Result::err).unwrap_or("实时回答已停止"));
-         }
-         _=tokio::time::sleep(Duration::from_secs(2))=>return Err("麦克风超时")
+            _=tokio::time::sleep(Duration::from_secs(2))=>return Err("麦克风超时")
         }
     }
     drop(microphone);
     drop(output);
     drop(blocks);
-    drop(send);
     asr.abort_all();
-    let _ = timeout(Duration::from_millis(400), duplex.join_next()).await;
-    let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+    let _ = timeout(
+        Duration::from_millis(400),
+        tokio::task::spawn_blocking(move || worker.join()),
+    )
+    .await;
     Ok(())
 }

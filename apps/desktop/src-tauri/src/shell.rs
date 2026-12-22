@@ -8,6 +8,8 @@ use flow_core::{Event, Mode, Scope, Stamp, Timeline};
 use flow_core::{
     echo::{Diagnostics, Scene},
     lifecycle::Exit,
+    live::{Metrics, Voice},
+    session::{SessionManager, Source},
 };
 pub use flow_transport::Connection;
 use serde::Serialize;
@@ -29,6 +31,9 @@ pub struct App {
 }
 pub struct Inner {
     pub clock: Timeline,
+    pub memory: SessionManager,
+    pub live: Voice,
+    network: Option<Job>,
     pub hotkey: bool,
     pub exclude: bool,
     pub raw: bool,
@@ -47,7 +52,7 @@ pub struct Inner {
     login_id: u64,
     drawer: bool,
     default_replies: bool,
-    video: Option<watch::Receiver<Option<Frame>>>,
+    pub video: Option<watch::Receiver<Option<Frame>>>,
     events: Option<mpsc::Sender<Packet>>,
     jobs: Vec<Job>,
     voice: Option<Job>,
@@ -55,6 +60,10 @@ pub struct Inner {
 #[derive(Serialize, Clone)]
 pub struct View {
     pub mode: Mode,
+    pub memory_id: u64,
+    pub turns: usize,
+    pub goal: String,
+    pub metrics: Metrics,
     pub mic: bool,
     pub replies: bool,
     pub ready: bool,
@@ -78,6 +87,9 @@ impl Inner {
     fn new(pref: bool) -> Self {
         Self {
             clock: Timeline::default(),
+            memory: Default::default(),
+            live: Default::default(),
+            network: None,
             hotkey: false,
             exclude: false,
             raw: false,
@@ -125,10 +137,20 @@ impl Inner {
         }
     }
     fn stop_media(&mut self) {
+        self.stop_visual();
+        self.stop_voice();
+        if let Some(task) = self.network.take() {
+            task.abort()
+        }
+        self.live.silence();
+        self.live = Voice::default();
+        self.memory.reset();
+    }
+    fn stop_visual(&mut self) {
+        self.memory.cancel("切换来源，已中止");
         self.clear_review();
         self.busy = false;
         native_input::cancel();
-        self.stop_voice();
         for job in self.jobs.drain(..) {
             job.abort()
         }
@@ -145,6 +167,10 @@ impl Inner {
     fn view(&self) -> View {
         View {
             mode: self.clock.mode,
+            memory_id: self.memory.id(),
+            turns: self.memory.count(),
+            goal: self.memory.ledger.goal.clone(),
+            metrics: self.live.diagnostics(),
             mic: self.clock.mic,
             replies: self.clock.replies,
             hotkey: self.hotkey,
@@ -251,6 +277,9 @@ impl App {
         let mut i = self.lock();
         if i.review.as_ref().is_some_and(|r| r.id == id) {
             native_input::reviewing(false);
+            if !accept {
+                i.memory.cancel("用户拒绝，未执行");
+            }
             if let Some(r) = i.review.take()
                 && accept
             {
@@ -275,6 +304,10 @@ impl App {
         let (bar, workers, mut jobs, voice, link) = {
             let mut i = self.lock();
             i.clock.stop();
+            i.live.silence();
+            if let Some(j) = i.network.take() {
+                i.jobs.push(j)
+            }
             i.clear_review();
             i.login_id += 1;
             i.video = None;
@@ -352,6 +385,7 @@ impl App {
         native_input::cancel();
         let mut i = self.lock();
         if i.clock.mode == Mode::Flow {
+            i.memory.cancel("用户接管，已中止");
             i.clock.record(Event::Takeover);
         }
     }
@@ -427,7 +461,10 @@ impl App {
                     }
                     if !i.busy && i.clock.stamp().ms.saturating_sub(f.at.ms) < 4500 {
                         match out {
-                            Ok(text) => i.notice(format!("观察 · {text}")),
+                            Ok(text) => {
+                                i.memory.screen(f.at,&text);
+                                i.notice(format!("观察 · {text}"))
+                            },
                             Err(e) => i.notice(e),
                         }
                     }
@@ -456,7 +493,7 @@ impl App {
                     let Some(query) = i.clock.question(stamp) else {
                         continue;
                     };
-                    query
+                    i.memory.query(&query)
                 };
                 let answer=tokio::select!{
                     r=link.vision(&f.jpeg,Some(&query))=>r,
@@ -465,65 +502,115 @@ impl App {
                 let mut i = app.lock();
                 if i.clock.same_turn(stamp) {
                     match answer {
-                        Ok(t) => i.notice(format!("分析 · {t}")),
+                        Ok(t) => {i.memory.answer(stamp,&t); i.notice(format!("分析 · {t}"))},
                         Err(e) => i.notice(e),
                     }
                 }
             }
         }));
-        self.restart_audio(i);
+
         i.notice(if i.automation {
             "持续观察 · 等待指令"
         } else {
             "持续观察 · 只读"
         })
     }
-    fn restart_audio(self: &Arc<Self>, i: &mut Inner) {
+    fn set_microphone(self: &Arc<Self>, i: &mut Inner, on: bool) {
+        if !on && (i.live.responding || !i.live.play.lock().unwrap().is_empty()) {
+            i.memory.interrupt()
+        }
         i.stop_voice();
-        if i.clock.mode == Mode::Flow
-            && i.clock.mic
-            && let (Some(link), Some(video)) = (i.link.clone(), i.video.clone())
-        {
-            i.voice = Some(tauri::async_runtime::spawn(speech::run(
+        i.clock.microphone(on);
+        i.live.configure(i.clock.replies, i.scene);
+        let audio = i.live.microphone(on);
+        if !on {
+            return;
+        }
+        let Some(link) = i.link.clone() else { return };
+        let id = i.memory.id();
+        if let Some(rx) = audio {
+            i.network = Some(tauri::async_runtime::spawn(crate::companion::run(
                 self.clone(),
-                link,
-                i.clock.stamp().session,
-                video,
-                i.clock.replies,
-                i.scene,
+                link.clone(),
+                id,
+                rx,
             )));
         }
+        i.voice = Some(tauri::async_runtime::spawn(speech::run(
+            self.clone(),
+            link,
+            id,
+            i.live.generation,
+            i.live.play.clone(),
+            i.live.scene.subscribe(),
+        )));
     }
     pub fn audio(self: &Arc<Self>, mic: bool) {
         let mut i = self.lock();
         if mic {
-            let next = !i.clock.mic;
-            i.clock.microphone(next)
+            if i.clock.mode != Mode::Flow {
+                return;
+            }
+            let on = !i.clock.mic;
+            self.set_microphone(&mut i, on);
         } else {
-            i.clock.replies = !i.clock.replies;
-            let mic = i.clock.mic;
-            i.clock.microphone(mic)
+            let replies = !i.clock.replies;
+            i.clock.replies = replies;
+            let scene = i.scene;
+            if !replies && (i.live.responding || !i.live.play.lock().unwrap().is_empty()) {
+                i.memory.interrupt()
+            }
+            i.live.configure(replies, scene);
         }
-        self.restart_audio(&mut i);
-        bar::redraw(i.bar)
+        bar::redraw(i.bar);
     }
-    pub fn submit(&self, text: String, source: Option<Stamp>) -> Result<(), &'static str> {
+    fn clear_memory(self: &Arc<Self>) {
+        native_input::cancel();
         let mut i = self.lock();
-        if source.is_some_and(|s| {
-            !i.clock.same_utterance(s) || !i.clock.current(s) || !i.clock.same_turn(s)
+        let mic = i.clock.mic;
+        let scope = i.clock.scope;
+        i.clock.select(scope);
+        i.stop_media();
+        i.history.clear();
+        if i.clock.mode == Mode::Flow {
+            self.begin(&mut i);
+            if mic {
+                self.set_microphone(&mut i, true)
+            }
+        }
+        i.notice("新任务 · 已清空本机会话记忆");
+    }
+    pub fn submit(&self, text: String, source: Option<(Stamp, u64)>) -> Result<(), &'static str> {
+        let mut i = self.lock();
+        let serial = source.map_or_else(native_input::serial, |(_, serial)| serial);
+        if source.is_some_and(|(s, _)| {
+            serial != native_input::serial()
+                || !i.clock.same_utterance(s)
+                || !i.clock.current(s)
+                || !i.clock.same_turn(s)
         }) {
             return Err("语音指令已失效");
         }
         let event = if source.is_some() {
-            Event::Transcript(text)
+            Event::Transcript(text.clone())
         } else {
-            Event::Typed(text)
+            Event::Typed(text.clone())
         };
         let stamp = i.clock.record(event).ok_or("请开启 Flow 并输入单行文字")?;
+        i.memory.cancel("指令已更新，旧任务中止");
+        i.memory.record(
+            stamp,
+            if source.is_some() {
+                Source::Paraformer
+            } else {
+                Source::Typed
+            },
+            &text,
+        );
         i.events
             .as_ref()
             .ok_or("未连接")?
-            .try_send((stamp, native_input::serial()))
+            .try_send((stamp, serial))
             .map_err(|_| "请稍后再试")?;
         i.notice("正在结合画面分析");
         Ok(())
@@ -547,7 +634,9 @@ fn select_source(state: tauri::State<'_, Arc<App>>, id: String) -> Result<(), &'
     let mut i = state.lock();
     if scope != i.clock.scope {
         i.clock.select(scope);
-        i.stop_media();
+        i.stop_visual();
+        let stamp = i.clock.stamp();
+        i.memory.screen(stamp, "切换共享来源");
         i.history.clear();
         if i.clock.mode == Mode::Flow {
             state.begin(&mut i)
@@ -590,9 +679,8 @@ fn settings(state: tauri::State<'_, Arc<App>>, automation: bool, scene: Scene) {
     i.automation = automation;
     if i.scene != scene {
         i.scene = scene;
-        let mic = i.clock.mic;
-        i.clock.microphone(mic);
-        state.restart_audio(&mut i)
+        let replies = i.clock.replies;
+        i.live.configure(replies, scene);
     }
     i.notice(if automation {
         "已允许执行 · 需明确指令"
@@ -608,6 +696,7 @@ fn control(state: tauri::State<'_, Arc<App>>, action: String) {
         "reply" => state.inner().audio(false),
         "stop" => state.stop("F8 · 已急停"),
         "quit" => state.inner().quit(),
+        "clear_memory" => state.inner().clear_memory(),
         "logout" => {
             let mut i = state.lock();
             i.stop("已断开");

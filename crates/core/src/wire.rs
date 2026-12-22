@@ -30,9 +30,26 @@ impl Service {
     }
 }
 pub fn init() -> Value {
-    json!({"type":"session.init","payload":{"mode":"full_duplex","use_tts":true}})
+    init_with("你是中文实时语音助手，只对话，禁止操作。")
+}
+pub fn init_with(snapshot: &str) -> Value {
+    // llama.cpp-omni inserts this suffix after the reference audio embedding.
+    let text = snapshot.trim().replace('<', "＜").replace('>', "＞");
+    let text = if text.is_empty() {
+        "你是中文语音助手。"
+    } else {
+        &text
+    };
+    let suffix = format!(
+        "<|audio_end|>{}<|im_end|>\n",
+        text.chars().take(770).collect::<String>()
+    );
+    json!({"type":"session.init","payload":{"mode":"full_duplex","use_tts":true,"system_prompt":suffix}})
 }
 pub fn append(pcm: &[i16], jpeg: Option<&[u8]>) -> Option<Value> {
+    append_mode(pcm, jpeg, false)
+}
+pub fn append_mode(pcm: &[i16], jpeg: Option<&[u8]>, listen: bool) -> Option<Value> {
     if pcm.len() != 16000 {
         return None;
     }
@@ -40,7 +57,7 @@ pub fn append(pcm: &[i16], jpeg: Option<&[u8]>) -> Option<Value> {
         .iter()
         .flat_map(|s| (*s as f32 / 32768.).to_le_bytes())
         .collect();
-    let mut body = json!({"audio_base64":STANDARD.encode(bytes)});
+    let mut body = json!({"audio_base64":STANDARD.encode(bytes),"force_listen":listen});
     if let Some(image) = jpeg {
         if !image.starts_with(&[255, 216]) || image.len() > 900000 {
             return None;
