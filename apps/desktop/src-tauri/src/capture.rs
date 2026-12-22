@@ -24,6 +24,10 @@ pub struct Frame {
     pub jpeg: Arc<Vec<u8>>,
     pub at: Stamp,
     pub key: Vec<u8>,
+    pub revision: u64,
+    pub geo: Option<crate::native_input::Geometry>,
+    pub rgb: Arc<Vec<u8>>,
+    pub dims: (usize, usize),
 }
 #[derive(serde::Serialize)]
 pub struct Choice {
@@ -101,7 +105,12 @@ fn valid_window(hwnd: isize, pid: u32) -> bool {
         found == pid && found != 0 && found != std::process::id() && IsWindowVisible(h).as_bool()
     }
 }
-pub fn start(scope: Scope, session: u64, app: Weak<App>, tx: watch::Sender<Option<Frame>>) {
+pub fn start(
+    scope: Scope,
+    session: u64,
+    app: Weak<App>,
+    tx: watch::Sender<Option<Frame>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || unsafe {
         if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
             if let Some(a) = app.upgrade() {
@@ -116,7 +125,7 @@ pub fn start(scope: Scope, session: u64, app: Weak<App>, tx: watch::Sender<Optio
         {
             a.capture_failed(session)
         }
-    });
+    })
 }
 const FMT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 fn capture(
@@ -166,6 +175,8 @@ fn capture(
         }))?;
         let mut staging: Option<ID3D11Texture2D> = None;
         let mut next = Instant::now();
+        let mut revision = 0;
+        let mut previous = None;
         let live = || app.upgrade().is_some_and(|a| a.active(session));
         if live() {
             stream.StartCapture()?
@@ -180,6 +191,7 @@ fn capture(
                     return Err(E_FAIL.into());
                 }
                 if IsIconic(HWND(hwnd as _)).as_bool() {
+                    revision += 1;
                     tx.send_replace(None);
                     continue;
                 }
@@ -192,6 +204,7 @@ fn capture(
             let dims = frame.ContentSize()?;
             if dims.Width <= 0 || dims.Height <= 0 {
                 frame.Close()?;
+                revision += 1;
                 tx.send_replace(None);
                 continue;
             }
@@ -200,6 +213,7 @@ fn capture(
                 size = dims;
                 pool.Recreate(&interop, FMT, 2, size)?;
                 staging = None;
+                revision += 1;
                 tx.send_replace(None);
                 continue;
             }
@@ -210,6 +224,32 @@ fn capture(
             next = Instant::now() + Duration::from_millis(220);
             let Some(a) = app.upgrade() else { break };
             let Some(at) = a.frame(session) else { break };
+            let geo = crate::native_input::geometry(scope, size.Width as u32, size.Height as u32);
+            if geo != previous {
+                revision += 1;
+                previous = geo;
+            }
+            // WGC timestamps are QPC-based 100 ns units. A delayed pool frame
+            // may predate the command even if it was just dequeued.
+            use windows::Win32::System::Performance::{
+                QueryPerformanceCounter, QueryPerformanceFrequency,
+            };
+            let (mut counter, mut hz) = (0, 0);
+            QueryPerformanceCounter(&mut counter)?;
+            QueryPerformanceFrequency(&mut hz)?;
+            let age = (i128::from(counter) * 10_000_000 / i128::from(hz)
+                - i128::from(frame.SystemRelativeTime()?.Duration))
+                / 10000;
+            if !(-10..=450).contains(&age) {
+                revision += 1;
+                frame.Close()?;
+                tx.send_replace(None);
+                continue;
+            }
+            let at = Stamp {
+                ms: at.ms.saturating_sub(age.max(0) as u64),
+                ..at
+            };
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let src: ID3D11Texture2D = access.GetInterface()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -264,6 +304,10 @@ fn capture(
                     jpeg: Arc::new(jpeg),
                     at,
                     key,
+                    geo,
+                    revision,
+                    rgb: Arc::new(rgb),
+                    dims: (sw, sh),
                 }));
             }
         }

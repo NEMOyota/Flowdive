@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Flowdive · 离线练习</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#16353b;background:#f4f8f7;font:17px/1.6 'Segoe UI','Microsoft YaHei',sans-serif}
+main{margin:12vh auto 6vh;max-width:740px;padding:0 20px}h1{font-size:31px;margin:10px 0}small{color:#567078}
+section{border:1px solid #d8e6e4;background:white;border-radius:20px;margin:19px 0;padding:24px}
+button,input{font:inherit;border-radius:12px;padding:12px 20px}button{border:none;background:#1964ca;color:white;cursor:pointer;font-weight:600}
+#reset{color:#335257;background:#ebf3f3}#confirm{background:#9c4a20}
+input{display:block;width:100%;border:2px solid #ccdcd9;margin:8px 0 20px}
+input:focus{outline:3px solid #97eedc;border-color:#008770}
+output{color:#007560;display:block;font-weight:bold;margin-top:18px}
+div{display:flex;flex-wrap:wrap;gap:12px}
+</style>
+<main>
+<small>FLOWDIVE　 /　 本地练习</small>
+<h1>试试点击和中文输入</h1>
+<p>本页不会联网、发送内容或保存记录。开启 Flow 后，助手仍会按你的共享设置传输画面。</p>
+<section>
+<label for="name">练习姓名</label><input id="name" autocomplete="off" placeholder="在这里输入虚构的名字">
+<div><button id="blue">蓝色按钮</button><button id="confirm">模拟发送</button><button id="reset">重置</button></div>
+<output id="result" aria-live="polite">等待第一次点击</output>
+</section>
+<small>请勿在练习中填写真实身份或账号信息。按 F8 可停止 Flow。</small>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let n=0;
+el('blue').onclick=()=>{el('result').textContent='已点击蓝色按钮 '+(++n)+' 次'};
+el('confirm').onclick=()=>{el('result').textContent='模拟完成 · 没有发出数据'};
+el('reset').onclick=()=>{n=0;el('name').value='';el('result').textContent='等待第一次点击'};
+</script>
+</html>

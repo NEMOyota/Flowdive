@@ -21,10 +21,7 @@ pub const PIN: &str = match option_env!("FLOWDIVE_HOST_PIN") {
     Some(v) if !v.is_empty() => v,
     _ => "SHA256:LlwwBRmZCZUKD7EJuAb63+IXeEulboptJiIOlC3gNq4",
 };
-pub fn endpoint() -> Option<&'static str> {
-    option_env!("FLOWDIVE_SSH_HOST").filter(|s| valid_dns(s))
-}
-fn valid_dns(host: &str) -> bool {
+pub fn valid_dns(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|part| {
@@ -92,8 +89,10 @@ async fn get_key(ssh: &client::Handle<Verify>) -> Outcome<Zeroizing<String>> {
     parse_key(&buf)
 }
 impl Connection {
-    pub async fn login(user: String, password: Zeroizing<String>) -> Outcome<Self> {
-        let host = endpoint().ok_or("此构建未配置服务器地址")?;
+    pub async fn login(host: &str, user: String, password: Zeroizing<String>) -> Outcome<Self> {
+        if !valid_dns(host) {
+            return Err("请输入服务器主机名，不含端口");
+        }
         if !valid_user(&user) || password.is_empty() {
             return Err("请输入有效的用户名和密码");
         }
@@ -203,6 +202,49 @@ impl Connection {
         };
         tokio::pin!(exchange);
         tokio::select! {biased;r=&mut exchange=>r,_=conn=>exchange.await}
+    }
+    pub async fn disconnect(&self) {
+        let _ = timeout(
+            Duration::from_millis(650),
+            self.ssh
+                .disconnect(russh::Disconnect::ByApplication, "", ""),
+        )
+        .await;
+    }
+    pub async fn infer(
+        &self,
+        s: Service,
+        jpeg: &[u8],
+        role: &str,
+        task: &str,
+        limit: u32,
+    ) -> Outcome<String> {
+        let index = match s {
+            Service::Planner => 0,
+            Service::Owl => 1,
+            _ => return Err("服务无操作权限"),
+        };
+        let model = self.models[index]
+            .as_deref()
+            .ok_or("规划或定位服务未就绪")?;
+        let body = flow_core::automation::image_message(model, jpeg, role, task, limit)
+            .to_string()
+            .into_bytes();
+        let v = timeout(
+            Duration::from_secs(18),
+            self.request(s, "/v1/chat/completions", Some(body)),
+        )
+        .await
+        .map_err(|_| "操作推理超时")??;
+        let choice = &v["choices"][0];
+        if choice["finish_reason"].as_str() != Some("stop") {
+            return Err("模型响应不完整");
+        }
+        choice["message"]["content"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .map(str::to_owned)
+            .ok_or("没有有效的操作提议")
     }
     pub async fn vision(&self, jpeg: &[u8], question: Option<&str>) -> Outcome<String> {
         let (s, index) = if question.is_some() {

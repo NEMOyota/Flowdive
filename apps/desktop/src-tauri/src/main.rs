@@ -16,3 +16,7 @@ fn main() {
     #[cfg(not(windows))]
     eprintln!("Flowdive requires Windows 10/11 x64");
 }
+#[cfg(windows)]
+mod driver;
+#[cfg(windows)]
+mod native_input;

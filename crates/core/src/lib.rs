@@ -216,7 +216,7 @@ impl Timeline {
         if self.speaking
             || self.task.is_some()
             || !self.current(intent)
-            || self.stamp().ms.saturating_sub(intent.ms) > 20_000
+            || self.stamp().ms.saturating_sub(intent.ms) > automation::MAX_MS
             || !self
                 .events
                 .iter()
@@ -229,7 +229,7 @@ impl Timeline {
         true
     }
     pub(crate) fn consume(&mut self, id: u64) -> bool {
-        if id <= self.last_action || self.steps >= 10 {
+        if id <= self.last_action || self.steps >= automation::MAX_STEPS {
             return false;
         }
         self.last_action = id;
@@ -242,10 +242,16 @@ impl Timeline {
             && !self.held
             && self
                 .task
-                .is_some_and(|s| self.stamp().ms.saturating_sub(s.ms) < 90_000)
+                .is_some_and(|s| self.stamp().ms.saturating_sub(s.ms) < automation::MAX_MS)
     }
     pub fn literal(&self, text: &str) -> bool {
-        !text.trim().is_empty() && text.chars().count()<=120 && !text.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')) &&
-   self.events.iter().any(|(s,e)|Some(*s)==self.task && matches!(e,Event::Typed(v)|Event::Transcript(v) if v.contains(text)))
+        self.events.iter().any(|(s, e)| {
+            Some(*s) == self.task
+                && matches!(e,Event::Typed(v)|Event::Transcript(v) if automation::literal(v,text))
+        })
     }
 }
+
+pub mod automation;
+pub mod echo;
+pub mod lifecycle;

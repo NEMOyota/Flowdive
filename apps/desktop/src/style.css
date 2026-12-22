@@ -24,7 +24,7 @@ main {
   max-width: 540px;
   margin: auto;
   background: linear-gradient(152deg, #f4faf8 0%, #fff 34%, #fff 82%, #f7faf9);
-  padding: 23px 26px 18px;
+  padding: 19px 26px 13px;
 }
 .logo {
   display: flex;
@@ -276,4 +276,70 @@ main[data-popup="type"] {
 }
 main[data-popup="type"] .box {
   margin-top: 0;
+}
+.quit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #aa302c;
+  font-weight: 600;
+  font-size: 12px;
+  background: #fff1ef;
+  padding: 7px 10px;
+  border: 1px solid #f4d8d6;
+  border-radius: 10px;
+}
+.quit:hover {
+  background: #ffdfdb;
+}
+header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f7fcfa;
+  padding-block: 6px;
+}
+.first-pref {
+  margin-top: 10px;
+  margin-bottom: 10px;
+  border: none;
+  padding-top: 0;
+}
+.scenes {
+  display: flex;
+  gap: 4px;
+  background: #eff4f3;
+  border-radius: 12px;
+  padding: 4px;
+  margin: 12px 0;
+}
+.scenes button {
+  flex: 1 0 auto;
+  font-size: 12px;
+  padding: 8px 4px;
+  border-radius: 8px;
+}
+.scenes [aria-pressed="true"] {
+  background: white;
+  color: #006e5c;
+  box-shadow: 0 1px 4px #172f3517;
+  font-weight: 600;
+}
+nav {
+  margin: 14px 0 19px;
+}
+nav button {
+  gap: 4px;
+}
+.license {
+  font-size: 11px;
+  color: #60767c;
+  margin-top: 8px;
+  cursor: pointer;
+}
+.license pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 100px;
+  overflow: auto;
 }

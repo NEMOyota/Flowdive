@@ -4,7 +4,7 @@ members = ["crates/core", "crates/transport", "apps/desktop/src-tauri"]
 default-members = ["crates/core", "crates/transport"]
 
 [workspace.package]
-version = "0.3.0-alpha.0"
+version = "0.3.0-alpha.1"
 edition = "2024"
 rust-version = "1.90"
 

@@ -1,3 +1,4 @@
+import aecNotice from "./aec3-license.md?raw";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -14,6 +15,9 @@ import {
   LoaderCircle,
   Monitor,
   PanelsTopLeft,
+  Power,
+  Server,
+  SlidersHorizontal,
   Settings2,
   ShieldCheck,
   UserRound,
@@ -28,6 +32,8 @@ import {
   validTab,
   stateTitle,
   type Tab,
+  type Scene,
+  audioStatus,
   type View,
 } from "./state";
 import "./style.css";
@@ -35,6 +41,7 @@ import "./style.css";
 const panels: [Tab, string, LucideIcon][] = [
   ["settings", "连接", Settings2],
   ["sources", "画面", Monitor],
+  ["control", "控制", SlidersHorizontal],
   ["history", "动态", Clock3],
   ["type", "文字", Keyboard],
 ];
@@ -51,6 +58,7 @@ function App() {
   const [remember, keep] = useState(false);
   const [text, edit] = useState("");
   const [sources, list] = useState<Source[]>([]);
+  const host = useRef<HTMLInputElement>(null);
   const user = useRef<HTMLInputElement>(null),
     secret = useRef<HTMLInputElement>(null);
   const typing = useRef<HTMLInputElement>(null);
@@ -119,12 +127,25 @@ function App() {
     if (secret.current) secret.current.value = "";
     reveal(false);
     const connected = await run("login", {
+      host: host.current?.value.trim() ?? "",
       user: user.current?.value.trim(),
       password,
       remember,
     });
     if (connected) close();
   }
+  const quit = (
+    <button
+      type="button"
+      className="quit"
+      onClick={() => {
+        if (native) void invoke("control", { action: "quit" });
+      }}
+    >
+      <Power size={14} />
+      退出程序
+    </button>
+  );
   const sourceList = sources.length
     ? sources
     : [{ id: "primary", label: "整个桌面 · 主显示器" }];
@@ -147,11 +168,12 @@ function App() {
           <i />
           {stateTitle(v)}
         </span>
+        {quit}
         <button className="icon" onClick={close} aria-label="收起">
           <X size={18} />
         </button>
       </header>
-      <nav className="grid grid-cols-4 gap-1">
+      <nav className="grid grid-cols-5 gap-1">
         {panels.map(([t, name, Icon]) => (
           <button
             key={t}
@@ -184,6 +206,21 @@ function App() {
                 <p className="summary">
                   连接后，点击顶部 Flow 开始共享主显示器。
                 </p>
+                <label className="box">
+                  <Server size={17} />
+                  <input
+                    aria-label="SSH 主机名"
+                    ref={host}
+                    autoComplete="off"
+                    required={!v.configured}
+                    placeholder={
+                      v.configured
+                        ? "使用本机已保存的主机名"
+                        : "SSH 主机名（不含端口）"
+                    }
+                    maxLength={253}
+                  />
+                </label>
                 <label className="box">
                   <UserRound size={17} />
                   <input
@@ -239,7 +276,7 @@ function App() {
                   </button>
                 </div>
                 <button
-                  disabled={busy || !v.configured || !native}
+                  disabled={busy || !native}
                   className="primary w-full"
                   type="submit"
                 >
@@ -252,7 +289,7 @@ function App() {
                 {!v.configured && (
                   <p className="warn">
                     {native
-                      ? "当前构建未注入服务器地址，请使用已配置版本。"
+                      ? "首次连接后，主机名仅保存在这台电脑上。"
                       : "界面预览 · 连接仅在 Windows 客户端可用"}
                   </p>
                 )}
@@ -261,7 +298,9 @@ function App() {
               <>
                 <h2>服务连接</h2>
                 <p className="summary">
-                  当前版本仅观察和分析，不会点击或输入。
+                  {v.automation
+                    ? "进入 Flow 后可用语音或文字下达操作指令。"
+                    : "只读观察已开启，可在「控制」中切换。"}
                 </p>
                 <div className="services grid grid-cols-2 gap-2">
                   {services.map((name, i) => (
@@ -278,7 +317,9 @@ function App() {
                 </div>
                 {!v.ready && (
                   <p className="warn">
-                    F8、物理接管或截屏排除不可用，无法开始共享。
+                    {!v.hotkey
+                      ? "F8 注册失败，请释放热键并重启，已禁止电脑操作。"
+                      : "物理接管或截屏保护不可用，已禁止共享。"}
                   </p>
                 )}
                 <button
@@ -297,6 +338,66 @@ function App() {
                 </button>
               </>
             )}
+          </>
+        )}
+        {tab === "control" && (
+          <>
+            <h2>电脑操作</h2>
+            <div className="pref first-pref flex items-center gap-3">
+              <ShieldCheck size={18} />
+              <div>
+                {v.automation ? "允许在 Flow 中执行指令" : "只读观察"}
+                <small>每轮最多 10 步、16 次规划与复查、90 秒</small>
+              </div>
+              <button
+                aria-label="电脑操作"
+                role="switch"
+                aria-checked={v.automation}
+                className="switch ml-auto"
+                disabled={!native || busy}
+                onClick={() =>
+                  void run("settings", {
+                    automation: !v.automation,
+                    scene: v.scene,
+                  })
+                }
+              >
+                <i />
+              </button>
+            </div>
+            <p className="summary">
+              移动鼠标或按键即可接管。敏感操作需在顶部确认一次，按 F8
+              立即停止共享。
+            </p>
+            <h2>音频场景</h2>
+            <div className="scenes" role="group" aria-label="音频场景">
+              {(
+                [
+                  ["auto", "自动"],
+                  ["headset", "耳机全双工"],
+                  ["speaker", "扬声器外放（回声消除）"],
+                ] as [Scene, string][]
+              ).map(([id, name]) => (
+                <button
+                  key={id}
+                  aria-pressed={v.scene === id}
+                  disabled={!native || busy}
+                  onClick={() =>
+                    void run("settings", {
+                      automation: v.automation,
+                      scene: id,
+                    })
+                  }
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+            <small role="status">{audioStatus(v)}</small>
+            <details className="license">
+              <summary>回声消除组件许可</summary>
+              <pre>{aecNotice}</pre>
+            </details>
             <div className="pref flex items-center gap-3">
               {v.default_replies ? (
                 <Volume2 size={18} />
@@ -304,7 +405,7 @@ function App() {
                 <VolumeX size={18} />
               )}
               <div>
-                默认语音回答<small>下次启动生效，建议使用耳机</small>
+                默认语音回答<small>下次启动生效，本次请点悬浮条扬声器</small>
               </div>
               <button
                 role="switch"
@@ -358,7 +459,10 @@ function App() {
         )}
         {tab === "history" && (
           <>
-            <h2>最近动态</h2>
+            <div className="flex items-center gap-3">
+              <h2>最近动态</h2>
+              {compact && quit}
+            </div>
             <p className="summary">
               本次共享已取样 {v.count} 帧，停止后清空记录。
             </p>
@@ -371,8 +475,8 @@ function App() {
         )}
         {tab === "type" && (
           <>
-            <h2>结合画面提问</h2>
-            <p className="summary">只读分析 · 支持中文输入，按 Enter 发送。</p>
+            <h2>文字指令与提问</h2>
+            <p className="summary">支持中文输入，按 Enter 发送。</p>
             <form
               className="box"
               onSubmit={async (e) => {
@@ -387,7 +491,11 @@ function App() {
                 autoComplete="off"
                 value={text}
                 onChange={(e) => edit(e.target.value)}
-                placeholder="当前画面里有什么？"
+                placeholder={
+                  v.automation
+                    ? "描述任务或询问当前画面"
+                    : "询问当前画面 · 只读"
+                }
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing && e.key === "Enter")
                     e.stopPropagation();
@@ -412,13 +520,8 @@ function App() {
       </section>
       <footer className="flex items-center gap-1.5">
         <ShieldCheck size={14} />
-        只读验证版 <span>·</span> F8 急停
-        <button
-          className="ml-auto"
-          onClick={() => void run("control", { action: "quit" })}
-        >
-          退出 Flowdive
-        </button>
+        {v.automation ? "需明确指令" : "只读观察"} <span>·</span> F8 急停
+        <span className="ml-auto">v0.3.0 α1</span>
       </footer>
     </main>
   );

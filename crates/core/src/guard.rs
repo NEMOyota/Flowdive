@@ -49,6 +49,15 @@ pub struct Proposal {
 }
 pub struct Consent(Proposal);
 impl Consent {
+    /// Redeem once after a second independent grounding and pixel check.
+    /// Only capture time may advance. The task, surface, target and id are immutable.
+    pub fn rechecked(mut self, next: &Proposal) -> Option<Self> {
+        if self.0.stamp.ms > next.stamp.ms || next.stamp.ms - self.0.stamp.ms > 25_000 {
+            return None;
+        }
+        self.0.stamp.ms = next.stamp.ms;
+        (self.0 == *next).then_some(self)
+    }
     pub fn from_local_confirmation(p: &Proposal) -> Self {
         Self(p.clone())
     }

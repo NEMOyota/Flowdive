@@ -15,6 +15,7 @@ use windows::{
         UI::{
             HiDpi::*,
             Input::{KeyboardAndMouse::*, *},
+            Shell::*,
             WindowsAndMessaging::*,
         },
     },
@@ -103,7 +104,8 @@ pub fn install(app: Arc<App>) -> Result<()> {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: h,
         });
-        let raw = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok();
+        let raw = crate::native_input::install().is_ok()
+            && RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok();
         {
             let mut i = app.lock();
             i.raw = raw;
@@ -111,9 +113,15 @@ pub fn install(app: Arc<App>) -> Result<()> {
             i.exclude = exclude;
             i.bar = h.0 as isize;
             if !exclude || !hotkey || !raw {
-                i.notice("安全检查失败 · Flow 未启用")
+                i.notice(if !hotkey {
+                    "F8 被占用 · 禁止操作"
+                } else {
+                    "接管或截屏保护失败 · 禁止操作"
+                })
             }
         }
+        BAR.store(h.0 as isize, std::sync::atomic::Ordering::Release);
+        let _ = Shell_NotifyIconW(NIM_ADD, &tray(h));
         layout(h)
     }
 }
@@ -127,8 +135,27 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     app.stop("F8 · 已急停");
                     return LRESULT(0);
                 }
-                WM_INPUT => {
+                WM_INPUT => crate::native_input::raw(l),
+                TRAY if l.0 as u32 == WM_LBUTTONUP => {
+                    app.panel("settings");
+                    return LRESULT(0);
+                }
+                WM_RBUTTONUP | TRAY if msg != TRAY || l.0 as u32 == WM_RBUTTONUP => {
                     app.takeover();
+                    menu(h, app);
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (l.0 & 65535) as i32 * 96 / GetDpiForWindow(h).max(96) as i32;
+                    let id = app.view().review.map(|(id, _)| id);
+                    PRESS.set(
+                        if crate::native_input::take_physical_down() && (374..=450).contains(&x) {
+                            id
+                        } else {
+                            None
+                        },
+                    );
+                    return LRESULT(0);
                 }
                 WM_DPICHANGED | WM_DISPLAYCHANGE => {
                     app.takeover();
@@ -136,6 +163,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
                 WM_LBUTTONUP => {
                     let x = (l.0 & 65535) as i32 * 96 / GetDpiForWindow(h).max(96) as i32;
+                    let pressed = PRESS.take();
+                    if let Some((id, _)) = app.view().review {
+                        match x {
+                            374..=450 if pressed == Some(id) => app.confirm(id, true),
+                            451..=521 => app.confirm(id, false),
+                            522.. => app.stop("F8 · 已急停"),
+                            _ => {}
+                        }
+                        return LRESULT(0);
+                    }
                     match x {
                         0..=218 => app.panel("history"),
                         219..=296 => app.toggle(),
@@ -156,12 +193,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     return LRESULT(0);
                 }
                 WM_CLOSE => {
-                    app.stop("已停止");
+                    app.quit();
                     return LRESULT(0);
                 }
                 WM_DESTROY => {
-                    let _ = UnregisterHotKey(Some(h), 1);
-                    app.stop("已停止");
+                    uninstall(h.0 as isize);
                 }
                 _ => {}
             }
@@ -249,6 +285,15 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
         let green = 0x087a63;
         let muted = 0x64737e;
         rt.BeginDraw();
+        if let Some((_, summary)) = &v.review {
+            rt.Clear(Some(&color(0xfff2d8)));
+            label(summary, 15., 370., 0x583305, 12., font, false)?;
+            rt.FillRoundedRectangle(&round(374., 9., 450., 45., 12.), &brush(0x8f4b09)?);
+            label("确认一次", 374., 450., 0xffffff, 13., font, true)?;
+            label("我来", 451., 521., ink, 13., font, true)?;
+            label("F8", 522., 586., 0xb52527, 14., font, true)?;
+            return rt.EndDraw(None, None);
+        }
         rt.Clear(Some(&color(0xfbfcfc)));
         rt.DrawRoundedRectangle(
             &round(0.8, 0.8, 595.2, 53.2, 19.),
@@ -310,5 +355,79 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
         rt.FillRoundedRectangle(&round(500., 11., 545., 43., 10.), &brush(0xffe8e6)?);
         label("F8", 500., 545., 0xb52527, 14., font, true)?;
         rt.EndDraw(None, None)
+    }
+}
+pub fn in_review(p: POINT) -> bool {
+    unsafe { WindowFromPoint(p) == HWND(BAR.load(std::sync::atomic::Ordering::Acquire) as _) }
+}
+static BAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+const TRAY: u32 = WM_APP + 24;
+thread_local! {static PRESS:std::cell::Cell<Option<u64>>=const{std::cell::Cell::new(None)};}
+fn tray(h: HWND) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: h,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+        ..Default::default()
+    };
+    for (dst, c) in data
+        .szTip
+        .iter_mut()
+        .zip("Flowdive · 右键退出".encode_utf16())
+    {
+        *dst = c
+    }
+    data
+}
+fn menu(h: HWND, app: &Arc<App>) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(m, MF_STRING, 1, w!("打开设置"));
+        let _ = AppendMenuW(m, MF_STRING, 2, w!("退出程序"));
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let id = TrackPopupMenu(
+                m,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                Some(0),
+                h,
+                None,
+            )
+            .0;
+            match id {
+                1 => app.panel("settings"),
+                2 => app.quit(),
+                _ => {}
+            }
+        }
+        let _ = DestroyMenu(m);
+    }
+}
+pub fn uninstall(id: isize) {
+    unsafe {
+        let h = HWND(id as _);
+        if BAR.swap(0, std::sync::atomic::Ordering::AcqRel) == 0 {
+            return;
+        }
+        let _ = UnregisterHotKey(Some(h), 1);
+        crate::native_input::unregister();
+        let devices = [2u16, 6].map(|usage| RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: usage,
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND::default(),
+        });
+        let _ = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray(h));
+    }
+}
+pub fn destroy(id: isize) {
+    unsafe {
+        let _ = DestroyWindow(HWND(id as _));
     }
 }

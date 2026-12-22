@@ -1,4 +1,4 @@
-//! Headphones first. A detector runs on native 20 ms blocks before either network path.
+//! A detector runs on native 20 ms blocks before either network path.
 use std::collections::VecDeque;
 #[derive(Default)]
 pub struct Vad {
@@ -79,7 +79,9 @@ pub fn ima(samples: &[i16]) -> Option<Vec<u8>> {
     };
     Some(
         samples
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| nibble(p[0]) << 4 | nibble(p[1]))
             .collect(),
     )

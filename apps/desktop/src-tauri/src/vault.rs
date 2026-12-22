@@ -4,10 +4,10 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 use zeroize::Zeroizing;
-fn id(user: &str) -> Vec<u16> {
+fn id(host: &str, user: &str) -> Vec<u16> {
     format!(
         "Flowdive/v3/{}/{}/{}/{}",
-        flow_transport::endpoint().unwrap_or_default(),
+        host,
         flow_transport::DEFAULT_PORT,
         flow_transport::PIN,
         user
@@ -16,11 +16,11 @@ fn id(user: &str) -> Vec<u16> {
     .chain([0])
     .collect()
 }
-pub fn save(user: &str, password: &str) -> bool {
+pub fn save(host: &str, user: &str, password: &str) -> bool {
     if password.is_empty() || password.len() > 2560 {
         return false;
     }
-    let mut target = id(user);
+    let mut target = id(host, user);
     let mut data = Zeroizing::new(password.as_bytes().to_vec());
     let entry = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
@@ -32,9 +32,9 @@ pub fn save(user: &str, password: &str) -> bool {
     };
     unsafe { CredWriteW(&entry, 0).is_ok() }
 }
-pub fn read(user: &str) -> Option<Zeroizing<String>> {
+pub fn read(host: &str, user: &str) -> Option<Zeroizing<String>> {
     unsafe {
-        let target = id(user);
+        let target = id(host, user);
         let mut ptr = std::ptr::null_mut();
         CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut ptr).ok()?;
         let entry = &*ptr;
@@ -52,6 +52,6 @@ pub fn read(user: &str) -> Option<Zeroizing<String>> {
         value
     }
 }
-pub fn forget(user: &str) -> bool {
-    unsafe { CredDeleteW(PCWSTR(id(user).as_ptr()), CRED_TYPE_GENERIC, None).is_ok() }
+pub fn forget(host: &str, user: &str) -> bool {
+    unsafe { CredDeleteW(PCWSTR(id(host, user).as_ptr()), CRED_TYPE_GENERIC, None).is_ok() }
 }
