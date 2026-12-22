@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "flow-core"
-version = "0.3.0-alpha.2"
+version = "0.3.0-alpha.3"
 dependencies = [
  "aec3",
  "base64 0.22.1",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "flow-transport"
-version = "0.3.0-alpha.2"
+version = "0.3.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "flow-core",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "flowdive"
-version = "0.3.0-alpha.2"
+version = "0.3.0-alpha.3"
 dependencies = [
  "base64 0.22.1",
  "cpal",

@@ -38,7 +38,7 @@ describe("safety indicators", () => {
     expect(audioStatus(blank)).toContain("开启 Flow");
     const diag = { ...blank.diag, scene: "headset" as const };
     expect(audioStatus({ ...live, diag })).toContain("AEC 关闭");
-    expect(audioStatus({ ...live, diag, replies: false })).toContain("仅转写");
+    expect(audioStatus({ ...live, diag, replies: false })).toContain("本机不播放，语音会话继续");
   });
   it("shows suppression and double talk separately", () => {
     const diag = {
@@ -59,7 +59,7 @@ describe("safety indicators", () => {
   });
 });
 
-import { usage } from "./state";
+import { serviceStatus, usage } from "./state";
 describe("session diagnostics", () => {
   it("keeps missing metrics distinct from zero", () => {
     expect(validTab("memory")).toBe(true);
@@ -71,5 +71,23 @@ describe("session diagnostics", () => {
     expect(usage({ ...blank.metrics, kv_cache_length: 6200 })).toEqual({
       text: "6200 / 8192", percent: 76, high: true,
     });
+  });
+});
+
+describe("server context sizes", () => {
+  const v = { ...blank, services: [true,true,true,true], mini_ctx: 24576,
+    ctx_configured: true, rollover_at: 18432, owl_ctx: 32768 };
+  it("uses the live window size and exact threshold", () => {
+    const read = (n: number) => usage({ ...blank.metrics, kv_cache_length: n }, v);
+    expect(read(6200)).toEqual({text:"6200 / 24576", percent:25, high:false});
+    expect(read(18431).high).toBe(false);
+    expect(read(18432)).toEqual({text:"18432 / 24576", percent:75, high:true});
+  });
+  it("distinguishes configured capacities, legacy fallback and missing metadata", () => {
+    expect(serviceStatus(v, 1)).toBe("在线 · 24K 上下文");
+    expect(serviceStatus(v, 2)).toBe("在线 · 32K 上下文");
+    expect(serviceStatus({ ...blank, services:v.services }, 1)).toBe("在线 · 默认 8K");
+    expect(serviceStatus({ ...v, owl_ctx:null }, 2)).toBe("在线");
+    expect(serviceStatus(blank, 2)).toBe("不可用");
   });
 });

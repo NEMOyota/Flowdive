@@ -3,7 +3,7 @@ use crate::shell::{App, Connection};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flow_core::{
     Mode, Stamp,
-    live::{Chunk, ROLL, VisualCadence, jpeg, retry_delay},
+    live::{Chunk, LEGACY_CTX, ROLL, VisualCadence, jpeg, retry_delay},
     wire,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -260,10 +260,11 @@ async fn connected(
                 } else {
                     None
                 };
-                let body = wire::append_mode(
+                // This backend must decode after every prefill. force_listen=true
+                // skips that step and can stall the KV cache. Mute via Sent.listen.
+                let body = wire::append(
                     &chunk.pcm,
                     image.as_ref().map(|p| p.bytes.as_slice()),
-                    listen,
                 )
                 .ok_or("语音数据无效")?;
                 let msg = body.to_string();
@@ -277,7 +278,7 @@ async fn connected(
                     toggled || image.as_ref().is_some_and(|p| !i.clock.active(p.at))
                 };
                 let msg = if changed {
-                    wire::append_mode(&chunk.pcm, None, listen)
+                    wire::append(&chunk.pcm, None)
                         .ok_or("语音数据无效")?
                         .to_string()
                 } else {
@@ -338,7 +339,7 @@ async fn connected(
                     return Err("语音响应超时");
                 }
                 let idle = pending.is_empty() && quiet.elapsed() > Duration::from_millis(800);
-                if app.lock().live.idle_rollover(idle) {
+                if app.lock().live.idle_rollover(idle, link.mini_ctx.unwrap_or(LEGACY_CTX)) {
                     let _ = timeout(Duration::from_millis(350), ws.close(None)).await;
                     return Err(ROLL);
                 }

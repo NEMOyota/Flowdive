@@ -10,7 +10,15 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub const DEPTH: usize = 8;
-pub const WATERMARK: u64 = 6200;
+pub const LEGACY_CTX: u64 = 8192;
+/// Leave a quarter of the window for a long turn, pending ASR and TTS.
+pub fn rollover_at(capacity: u64) -> u64 {
+    if capacity == LEGACY_CTX {
+        6200
+    } else {
+        capacity / 4 * 3
+    }
+}
 pub const ROLL: &str = "上下文高水位";
 pub type Playback = Arc<Mutex<VecDeque<f32>>>;
 pub struct Chunk {
@@ -160,13 +168,16 @@ impl Voice {
         m.audio_queued = self.tx.as_ref().map_or(0, |tx| DEPTH - tx.capacity());
         m
     }
-    pub fn idle_rollover(&self, server_idle: bool) -> bool {
+    pub fn idle_rollover(&self, server_idle: bool, capacity: u64) -> bool {
         self.mic
             && !self.speaking
             && !self.responding
             && self.pending_asr == 0
             && server_idle
-            && self.metrics.kv_cache_length.is_some_and(|n| n >= WATERMARK)
+            && self
+                .metrics
+                .kv_cache_length
+                .is_some_and(|n| n >= rollover_at(capacity))
             && self.play.lock().unwrap().is_empty()
             && self.tx.as_ref().is_some_and(|tx| tx.capacity() == DEPTH)
     }

@@ -227,26 +227,41 @@ fn watermarks_require_silence_and_no_unfinished_work() {
         ("response.done", 6200),
     ] {
         v.metrics.read(&json!({"type":kind,"metrics":{"kv_cache_length":n,"vision_tokens":64,"vision_slices":1}}));
-        assert_eq!(v.idle_rollover(true), n >= 6200);
+        assert_eq!(v.idle_rollover(true, LEGACY_CTX), n >= 6200);
     }
     v.metrics
         .read(&json!({"type":"response.done","metrics":{"vision_slices":0}}));
     assert_eq!(v.metrics.vision_tokens, Some(64));
     assert_eq!(v.metrics.vision_slices, Some(1));
-    assert!(!v.idle_rollover(false));
+    assert!(!v.idle_rollover(false, LEGACY_CTX));
     v.speaking = true;
-    assert!(!v.idle_rollover(true));
+    assert!(!v.idle_rollover(true, LEGACY_CTX));
     v.speaking = false;
     v.play.lock().unwrap().push_back(0.3);
-    assert!(!v.idle_rollover(true));
+    assert!(!v.idle_rollover(true, LEGACY_CTX));
     v.silence();
     v.pending_asr = 1;
-    assert!(!v.idle_rollover(true));
+    assert!(!v.idle_rollover(true, LEGACY_CTX));
     v.pending_asr = 0;
-    assert!(v.idle_rollover(true));
+    assert!(v.idle_rollover(true, LEGACY_CTX));
     v.queue(vec![0; 16000], 1, false);
-    assert!(!v.idle_rollover(true));
+    assert!(!v.idle_rollover(true, LEGACY_CTX));
     assert_eq!(retry_delay(50).as_secs(), 16);
+}
+#[test]
+fn expanded_context_preserves_old_threshold_only_for_legacy_deployments() {
+    let mut v = Voice::default();
+    let _rx = v.microphone(true).unwrap();
+    assert_eq!(rollover_at(24576), 18432);
+    for n in [6200, 8192, 18431, 18432, 18524] {
+        v.metrics
+            .read(&json!({"type":"response.output.delta","metrics":{"kv_cache_length":n}}));
+        assert!(v.idle_rollover(true, LEGACY_CTX));
+        assert_eq!(v.idle_rollover(true, 24576), n >= 18432);
+        assert!(!v.idle_rollover(false, 24576));
+    }
+    v.responding = true;
+    assert!(!v.idle_rollover(true, 24576));
 }
 #[test]
 fn vision_has_idle_normal_dynamic_and_question_rates() {

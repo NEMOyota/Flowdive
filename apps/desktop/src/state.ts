@@ -13,6 +13,10 @@ export type Metrics = {
 };
 export type View = {
   metrics: Metrics;
+  mini_ctx: number;
+  ctx_configured: boolean;
+  rollover_at: number;
+  owl_ctx: number | null;
   memory_id: number;
   goal: string;
   turns: number;
@@ -42,6 +46,10 @@ export type View = {
   };
 };
 export const blank: View = {
+  mini_ctx: 8192,
+  ctx_configured: false,
+  rollover_at: 6200,
+  owl_ctx: null,
   memory_id: 0,
   turns: 0,
   goal: "",
@@ -112,7 +120,7 @@ export function audioStatus(v: View) {
   const d = v.diag;
   if (d.scene === "auto") return "正在初始化音频…";
   const name = d.scene === "headset" ? "耳机" : "外放";
-  if (!v.replies) return name + " · 静音操作 · 仅转写指令，语音陪看保持监听";
+  if (!v.replies) return name + " · 静音操作 · 本机不播放，语音会话继续";
   if (!d.aec) return name + " · AEC 关闭";
   return [
     "外放 · AEC 已开启",
@@ -121,11 +129,20 @@ export function audioStatus(v: View) {
   ].join(" · ");
 }
 
-export function usage(m: Metrics) {
+export function usage(m: Metrics, window: Pick<View, "mini_ctx" | "rollover_at"> = blank) {
   const length = m.kv_cache_length;
   return {
-    text: length == null ? "等待读数" : length + " / 8192",
-    percent: length == null ? null : Math.round((length / 8192) * 100),
-    high: length != null && length >= 6200,
+    text: length == null ? "等待读数" : length + " / " + window.mini_ctx,
+    percent: length == null ? null : Math.round((length / window.mini_ctx) * 100),
+    high: length != null && length >= window.rollover_at,
   };
+}
+
+export function serviceStatus(v: View, index: number) {
+  if (!v.services[index]) return "不可用";
+  if (index === 1 && !v.ctx_configured) return "在线 · 默认 8K";
+  const ctx = index === 1 ? v.mini_ctx : index === 2 ? v.owl_ctx : null;
+  if (!ctx) return "在线";
+  const size = ctx % 1024 === 0 ? ctx / 1024 + "K" : String(ctx);
+  return "在线 · " + size + " 上下文";
 }

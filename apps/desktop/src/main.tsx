@@ -35,6 +35,7 @@ import {
   type Tab,
   type Scene,
   audioStatus,
+  serviceStatus,
   usage,
   type View,
 } from "./state";
@@ -138,7 +139,7 @@ function App() {
     if (connected) close();
   }
   const m = v.metrics;
-  const kv = usage(m);
+  const kv = usage(m, v);
   const quit = (
     <button
       type="button"
@@ -316,7 +317,7 @@ function App() {
                         <i />
                         {name}
                       </span>
-                      <small>{v.services[i] ? "在线" : "不可用"}</small>
+                      <small>{serviceStatus(v, i)}</small>
                     </div>
                   ))}
                 </div>
@@ -438,14 +439,14 @@ function App() {
             </div>
             <div className="context">
               <div className="flex justify-between">
-                <strong>MiniCPM 上下文</strong>
+                <strong>MiniCPM 上下文{v.connected && !v.ctx_configured && "（默认）"}</strong>
                 <span>{kv.text}{kv.percent != null && " · " + kv.percent + "%"}</span>
               </div>
               <progress aria-label="上下文占用" data-high={kv.high}
-                max={8192} value={m.kv_cache_length ?? 0} />
+                max={v.mini_ctx} value={m.kv_cache_length ?? 0} />
               <div className="flex justify-between">
                 <span>最近画面 {m.vision_tokens ?? "—"} tokens · {m.vision_slices ?? "—"} 切片</span>
-                <span>{kv.high ? "等待空闲换窗" : "换窗阈值 6200"}</span>
+                <span>{kv.high ? "等待空闲换窗" : "换窗阈值 " + v.rollover_at}</span>
               </div>
             </div>
             <dl>
@@ -567,7 +568,7 @@ function App() {
       <footer className="flex items-center gap-1.5">
         <ShieldCheck size={14} />
         {v.automation ? "需明确指令" : "只读观察"} <span>·</span> F8 急停
-        <span className="ml-auto">v0.3.0 α2</span>
+        <span className="ml-auto">v0.3.0 α3</span>
       </footer>
     </main>
   );

@@ -16,6 +16,7 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_PORT: u16 = 53837;
+const MINI_CTX_PATH: &str = ".config/flowdive/minicpm.ctx";
 pub const KEY_PATH: &str = ".config/strata/8080.key";
 pub const PIN: &str = match option_env!("FLOWDIVE_HOST_PIN") {
     Some(v) if !v.is_empty() => v,
@@ -57,6 +58,8 @@ pub struct Connection {
     key: Zeroizing<String>,
     pub models: [Option<String>; 2],
     pub healthy: [bool; 4],
+    pub mini_ctx: Option<u64>,
+    pub owl_ctx: Option<u64>,
 }
 fn parse_key(raw: &[u8]) -> Outcome<Zeroizing<String>> {
     let clean = raw
@@ -68,7 +71,32 @@ fn parse_key(raw: &[u8]) -> Outcome<Zeroizing<String>> {
     }
     Ok(Zeroizing::new(String::from_utf8_lossy(clean).into_owned()))
 }
-async fn get_key(ssh: &client::Handle<Verify>) -> Outcome<Zeroizing<String>> {
+// /health on llama.cpp-omni has no n_ctx. Accept only canonical, bounded
+// capacities from the same pinned SSH account. No path or shell overrides.
+fn parse_mini_ctx(raw: &[u8]) -> Option<u64> {
+    let clean = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    if !clean.iter().all(u8::is_ascii_digit) || clean.starts_with(b"0") {
+        return None;
+    }
+    let n = std::str::from_utf8(clean).ok()?.parse::<u64>().ok()?;
+    ((8192..=40960).contains(&n) && n.is_multiple_of(1024)).then_some(n)
+}
+async fn read_mini_ctx(sftp: &SftpSession) -> Option<u64> {
+    let mut buf = Vec::with_capacity(8);
+    // A valid file is at most five digits and CRLF. Read one extra byte to reject suffixes.
+    sftp.open(MINI_CTX_PATH)
+        .await
+        .ok()?
+        .take(8)
+        .read_to_end(&mut buf)
+        .await
+        .ok()?;
+    parse_mini_ctx(&buf)
+}
+async fn get_profile(ssh: &client::Handle<Verify>) -> Outcome<(Zeroizing<String>, Option<u64>)> {
     let channel = ssh
         .channel_open_session()
         .await
@@ -80,6 +108,15 @@ async fn get_key(ssh: &client::Handle<Verify>) -> Outcome<Zeroizing<String>> {
     let sftp = SftpSession::new(channel.into_stream())
         .await
         .map_err(|_| "无法连接 SFTP")?;
+    // Read both files concurrently on the existing authenticated SFTP session.
+    // A slow or missing capacity file must not invalidate a valid key.
+    let (key, ctx) = tokio::join!(
+        read_key(&sftp),
+        timeout(Duration::from_secs(8), read_mini_ctx(&sftp))
+    );
+    Ok((key?, ctx.ok().flatten()))
+}
+async fn read_key(sftp: &SftpSession) -> Outcome<Zeroizing<String>> {
     let file = sftp.open(KEY_PATH).await.map_err(|_| "无法读取服务密钥")?;
     let mut buf = Zeroizing::new(Vec::with_capacity(1027));
     file.take(1027)
@@ -87,6 +124,14 @@ async fn get_key(ssh: &client::Handle<Verify>) -> Outcome<Zeroizing<String>> {
         .await
         .map_err(|_| "密钥读取中断")?;
     parse_key(&buf)
+}
+fn model_info(v: &Value) -> Option<(String, Option<u64>)> {
+    let entry = &v["data"][0];
+    let name = entry["id"].as_str().filter(|x| !x.is_empty())?;
+    let capacity = entry["meta"]["n_ctx"]
+        .as_u64()
+        .filter(|n| (1..=1048576).contains(n));
+    Some((name.to_owned(), capacity))
 }
 impl Connection {
     pub async fn login(host: &str, user: String, password: Zeroizing<String>) -> Outcome<Self> {
@@ -119,12 +164,14 @@ impl Connection {
         if !ok.success() {
             return Err("用户名或密码错误");
         }
-        let key = timeout(Duration::from_secs(12), get_key(&ssh))
+        let (key, mini_ctx) = timeout(Duration::from_secs(20), get_profile(&ssh))
             .await
             .map_err(|_| "SFTP 超时")??;
         let mut c = Self {
             ssh,
             key,
+            mini_ctx,
+            owl_ctx: None,
             models: [None, None],
             healthy: [false; 4],
         };
@@ -135,7 +182,8 @@ impl Connection {
             c.health(Service::Transcript)
         );
         c.healthy = [a.is_some(), b.is_some(), d.is_some(), e.is_some()];
-        c.models = [a, d];
+        c.owl_ctx = d.as_ref().and_then(|(_, ctx)| *ctx);
+        c.models = [a.map(|(m, _)| m), d.map(|(m, _)| m)];
         Ok(c)
     }
     pub fn alive(&self) -> bool {
@@ -148,17 +196,14 @@ impl Connection {
             .map(|c| c.into_stream())
             .map_err(|_| "服务通道不可用")
     }
-    async fn health(&self, s: Service) -> Option<String> {
+    async fn health(&self, s: Service) -> Option<(String, Option<u64>)> {
         let v = timeout(Duration::from_secs(6), self.request(s, s.health(), None))
             .await
             .ok()?
             .ok()?;
         match s {
-            Service::Planner | Service::Owl => v["data"][0]["id"]
-                .as_str()
-                .filter(|x| !x.is_empty())
-                .map(str::to_string),
-            _ => (v["status"] == "ok").then(String::new),
+            Service::Planner | Service::Owl => model_info(&v),
+            _ => (v["status"] == "ok").then(|| (String::new(), None)),
         }
     }
     async fn request(&self, s: Service, path: &str, body: Option<Vec<u8>>) -> Outcome<Value> {
@@ -305,6 +350,34 @@ pub async fn open_duplex<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_file_is_optional_and_strict() {
+        for raw in ["24576", "24576\n", "24576\r\n"] {
+            assert_eq!(parse_mini_ctx(raw.as_bytes()), Some(24576));
+        }
+        for raw in [
+            "",
+            "0",
+            "4096",
+            "24575",
+            "-24576",
+            "024576",
+            "24576\n1",
+            "24576\n\n",
+            "24576x",
+            "65536",
+            "24K",
+        ] {
+            assert_eq!(parse_mini_ctx(raw.as_bytes()), None);
+        }
+    }
+    #[test]
+    fn owl_reports_effective_context_not_training_limit() {
+        let mut v = serde_json::json!({"data":[{"id":"local","meta":{"n_ctx_train":32768}}]});
+        assert_eq!(model_info(&v), Some(("local".into(), None)));
+        v["data"][0]["meta"]["n_ctx"] = 16384.into();
+        assert_eq!(model_info(&v), Some(("local".into(), Some(16384))));
+    }
     #[test]
     fn no_untrusted_destinations() {
         for host in ["", "https://invalid", "a:22", "a@b", "a b", "x\n", "a..b"] {

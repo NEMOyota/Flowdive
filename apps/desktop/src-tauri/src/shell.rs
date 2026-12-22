@@ -8,7 +8,7 @@ use flow_core::{Event, Mode, Scope, Stamp, Timeline};
 use flow_core::{
     echo::{Diagnostics, Scene},
     lifecycle::Exit,
-    live::{Metrics, Voice},
+    live::{LEGACY_CTX, Metrics, Voice, rollover_at},
     session::{SessionManager, Source},
 };
 pub use flow_transport::Connection;
@@ -64,6 +64,10 @@ pub struct View {
     pub turns: usize,
     pub goal: String,
     pub metrics: Metrics,
+    pub mini_ctx: u64,
+    pub ctx_configured: bool,
+    pub rollover_at: u64,
+    pub owl_ctx: Option<u64>,
     pub mic: bool,
     pub replies: bool,
     pub ready: bool,
@@ -165,7 +169,13 @@ impl Inner {
         self.notice(msg)
     }
     fn view(&self) -> View {
+        let configured = self.link.as_ref().and_then(|link| link.mini_ctx);
+        let mini_ctx = configured.unwrap_or(LEGACY_CTX);
         View {
+            mini_ctx,
+            ctx_configured: configured.is_some(),
+            rollover_at: rollover_at(mini_ctx),
+            owl_ctx: self.link.as_ref().and_then(|link| link.owl_ctx),
             mode: self.clock.mode,
             memory_id: self.memory.id(),
             turns: self.memory.count(),

@@ -1,6 +1,6 @@
-# Flowdive · 0.3.0-alpha.2
+# Flowdive · 0.3.0-alpha.3
 
-Windows 10 22H2 / Windows 11 x64 的悬浮桌面助手。本版可在明确指令下操作当前前台窗口。请先阅读 [体验说明和安全验收步骤](docs/alpha2.md)，使用 [离线练习页](docs/practice.html)。顶部原生悬浮条负责共享与急停，Tauri v2 和 React 提供登录、范围选择、近期动态与中文输入。客户端不含模型。
+Windows 10 22H2 / Windows 11 x64 的悬浮桌面助手。本版可在明确指令下操作当前前台窗口。请先阅读 [体验说明和安全验收步骤](docs/alpha3.md)，使用 [离线练习页](docs/practice.html)。顶部原生悬浮条负责共享与急停，Tauri v2 和 React 提供登录、范围选择、近期动态与中文输入。客户端不含模型。
 
 ## 开始使用
 
@@ -31,4 +31,4 @@ node scripts/check.mjs source
 
 Windows 下执行 `cargo build --locked --release -p flowdive`。默认 SSH 端口 53837。主机名只在运行时输入，公开构建不得注入个人地址或凭据。部署自定义服务器时，用独立可信渠道核实的 ED25519 公开指纹配置编译变量 `FLOWDIVE_HOST_PIN`。
 
-参考 [早期只读架构归档](docs/phase0.md) 与 [本次升级和测试边界](docs/alpha2.md)。
+参考 [早期只读架构归档](docs/phase0.md) 与 [本次升级和测试边界](docs/alpha3.md)。

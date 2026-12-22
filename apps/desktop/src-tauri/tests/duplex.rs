@@ -45,11 +45,14 @@ mod shell {
             self.0.lock().unwrap()
         }
     }
-    pub struct Connection(pub mpsc::Sender<DuplexStream>);
+    pub struct Connection {
+        pub tx: mpsc::Sender<DuplexStream>,
+        pub mini_ctx: Option<u64>,
+    }
     impl Connection {
         pub async fn duplex(&self, prompt: &str) -> Result<(Socket, Value), &'static str> {
             let (a, b) = tokio::io::duplex(256 * 1024);
-            self.0.send(b).await.map_err(|_| "closed")?;
+            self.tx.send(b).await.map_err(|_| "closed")?;
             flow_transport::open_duplex(a, prompt).await
         }
     }
@@ -77,6 +80,9 @@ async fn emit(ws: &mut Socket, v: Value) {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_capacity(None)
+    }
+    fn with_capacity(mini_ctx: Option<u64>) -> Self {
         let app = Arc::new(shell::App::default());
         let (id, audio) = {
             let mut i = app.lock();
@@ -85,7 +91,7 @@ impl Fixture {
             (i.memory.id(), i.live.microphone(true).unwrap())
         };
         let (tx, rx) = mpsc::channel(1);
-        let link = Arc::new(shell::Connection(tx));
+        let link = Arc::new(shell::Connection { tx, mini_ctx });
         let job = tokio::spawn(companion::run(app.clone(), link, id, audio));
         Self { app, rx, job }
     }
@@ -138,11 +144,72 @@ async fn mute_scene_and_capture_change_keep_one_real_websocket() {
         }
         f.send();
         let p = receive(&mut ws).await;
-        assert_eq!(p["input"]["force_listen"], !replies);
+        assert_eq!(p["input"]["force_listen"], false);
         emit(&mut ws,json!({"type":"response.output.delta","kind":"listen","response_id":format!("first_resp_{n}")})).await;
     }
     assert!(f.rx.try_recv().is_err());
     assert_eq!(f.app.lock().live.metrics.session_id, "first");
+}
+#[tokio::test]
+async fn local_mute_advances_kv_but_never_plays_muted_audio() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut f = Fixture::with_capacity(Some(24576));
+    let (mut ws, _) = f.accept("mute").await;
+    f.app.lock().live.configure(false, Scene::Speaker);
+    f.send();
+    assert_eq!(receive(&mut ws).await["input"]["force_listen"], false);
+    let voice = json!({"type":"response.output.delta","kind":"audio","response_id":"mute_resp_1","audio":STANDARD.encode(0.25f32.to_le_bytes())});
+    emit(&mut ws, voice.clone()).await;
+    emit(&mut ws,json!({"type":"response.done","response_id":"mute_resp_1","text":"不应进入记忆","metrics":{"kv_cache_length":7090}})).await;
+    timeout(Duration::from_secs(2), async {
+        while f.app.lock().live.metrics.kv_cache_length != Some(7090) {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut i = f.app.lock();
+        assert!(i.live.play.lock().unwrap().is_empty());
+        assert!(!i.memory.query("测试").contains("不应进入记忆"));
+        i.live.configure(true, Scene::Speaker);
+    }
+    emit(&mut ws, voice).await;
+    f.send();
+    receive(&mut ws).await;
+    emit(&mut ws,json!({"type":"response.output.delta","kind":"audio","response_id":"mute_resp_2","audio":STANDARD.encode(0.5f32.to_le_bytes())})).await;
+    timeout(Duration::from_secs(2), async {
+        while f.app.lock().live.play.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    let i = f.app.lock();
+    assert_eq!(i.live.play.lock().unwrap().as_slices().0, &[0.5]);
+    assert_eq!(i.live.metrics.reconnects, 0);
+}
+#[tokio::test]
+async fn expanded_window_reconnects_at_18432_and_restores_memory() {
+    let mut f = Fixture::with_capacity(Some(24576));
+    let (mut ws, _) = f.accept("old").await;
+    f.remember();
+    for (seq, kv) in [(1, 6200), (2, 18431), (3, 18432)] {
+        f.send();
+        receive(&mut ws).await;
+        emit(&mut ws,json!({"type":"response.output.delta","kind":"listen","response_id":format!("old_resp_{seq}"),"metrics":{"kv_cache_length":kv}})).await;
+        if kv < 18432 {
+            sleep(Duration::from_millis(1100)).await;
+            let i = f.app.lock();
+            assert_eq!(i.live.metrics.kv_cache_length, Some(kv));
+            assert_eq!(i.live.metrics.reconnects, 0);
+        }
+    }
+    let (_ws, prompt) = f.accept("fresh").await;
+    assert!(prompt.contains("青松47"));
+    let i = f.app.lock();
+    assert_eq!(i.live.metrics.reconnects, 1);
+    assert_eq!(i.live.metrics.last_reconnect_reason, ROLL);
 }
 #[tokio::test]
 async fn broken_socket_reconnects_with_latest_history() {
