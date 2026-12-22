@@ -91,3 +91,19 @@ describe("server context sizes", () => {
     expect(serviceStatus(blank, 2)).toBe("不可用");
   });
 });
+
+import { canChangeReview } from "./state";
+describe("temporary review mode", () => {
+  const flow = { ...blank, connected: true, ready: true, mode: "Flow" as const };
+  it("requires an active, available controller", () => {
+    expect(canChangeReview(blank)).toBe(false);
+    expect(canChangeReview(flow)).toBe(true);
+    expect(canChangeReview({ ...flow, automation: false })).toBe(false);
+    expect(canChangeReview({ ...flow, ready: false })).toBe(false);
+    expect(canChangeReview({ ...flow, mode: "Waiting" })).toBe(false);
+  });
+  it("can restore review mid-task but cannot skip a pending review", () => {
+    expect(canChangeReview({ ...flow, busy: true })).toBe(false);
+    expect(canChangeReview({ ...flow, busy: true, skip_review: true })).toBe(true);
+  });
+});

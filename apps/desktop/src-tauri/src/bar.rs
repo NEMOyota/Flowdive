@@ -129,6 +129,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
     unsafe {
         if let Some(app) = APP.get() {
             match msg {
+                RESTORE_BAR => {
+                    let _ = layout(h);
+                    return LRESULT(0);
+                }
                 WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_HOTKEY if w.0 == 1 => {
@@ -312,10 +316,22 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
         label(&title, 35., 215., ink, 13., font, false)?;
         rt.FillRoundedRectangle(
             &round(221., 8., 293., 46., 13.),
-            &brush(if active { green } else { ink })?,
+            &brush(if v.skip_review {
+                0x984909
+            } else if active {
+                green
+            } else {
+                ink
+            })?,
         );
         label(
-            if active { "■ Flow" } else { "▶ Flow" },
+            if v.skip_review {
+                "■ 免确认"
+            } else if active {
+                "■ Flow"
+            } else {
+                "▶ Flow"
+            },
             221.,
             293.,
             0xffffff,
@@ -362,6 +378,65 @@ pub fn in_review(p: POINT) -> bool {
 }
 static BAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const TRAY: u32 = WM_APP + 24;
+const RESTORE_BAR: u32 = WM_APP + 25;
+const OBSTRUCTED: &str = "悬浮条遮挡目标，未执行";
+
+pub struct Placement(isize);
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 == BAR.load(std::sync::atomic::Ordering::Acquire) {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.0 as _)), RESTORE_BAR, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+fn bar_rect(id: isize) -> std::result::Result<RECT, &'static str> {
+    let mut r = RECT::default();
+    if id == 0 || unsafe { GetWindowRect(HWND(id as _), &mut r) }.is_err() {
+        return Err(OBSTRUCTED);
+    }
+    Ok(r)
+}
+/// Move only our own bar. Never dismiss other overlays, activate a window
+/// or treat a successful move as proof that the target is actually exposed.
+pub async fn make_room(
+    from: (i32, i32),
+    to: Option<(i32, i32)>,
+) -> std::result::Result<Placement, &'static str> {
+    let id = BAR.load(std::sync::atomic::Ordering::Acquire);
+    let r = bar_rect(id)?;
+    let y = flow_core::grounding::bar_top(
+        [r.left, r.top, r.right, r.bottom],
+        unsafe { GetSystemMetrics(SM_CYSCREEN) },
+        from,
+        to,
+    )
+    .ok_or(OBSTRUCTED)?;
+    if y == r.top {
+        return Ok(Placement(0));
+    }
+    unsafe {
+        SetWindowPos(
+            HWND(id as _),
+            None,
+            r.left,
+            y,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+        )
+        .map_err(|_| OBSTRUCTED)?;
+    }
+    let moved = Placement(id);
+    for _ in 0..25 {
+        if bar_rect(id)?.top == y {
+            return Ok(moved);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    }
+    Err(OBSTRUCTED)
+}
 thread_local! {static PRESS:std::cell::Cell<Option<u64>>=const{std::cell::Cell::new(None)};}
 fn tray(h: HWND) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {

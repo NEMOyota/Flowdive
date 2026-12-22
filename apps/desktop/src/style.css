@@ -392,3 +392,25 @@ nav button {
 }
 .new-task:enabled:hover { background: #dff5ee; }
 .memory small { margin-top: 8px; line-height: 1.6; }
+
+.review-setting {
+  padding: 8px 12px;
+  border: 1px solid #dde8e6;
+  border-radius: 12px;
+  font-size: 14px;
+}
+.review-setting[data-skip="true"] {
+  background: #fff6e8;
+  border-color: #f0d0a3;
+  color: #8e4709;
+}
+.review-setting[data-skip="true"] .switch { background: #984909; }
+.review-setting .switch { flex-shrink: 0; }
+.review-setting small { font-size: 12px; }
+.takeover-note { margin: 6px 0 12px; }
+main:has(.review-setting) nav { margin-bottom: 12px; }
+main:has(.review-setting) :is(.pref:not(.first-pref),footer) {
+  margin-top: 12px;
+  padding-top: 9px;
+}
+main:has(.review-setting) .scenes { margin: 8px 0; }

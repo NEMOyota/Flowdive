@@ -65,6 +65,10 @@ mod capture {
     }
 }
 mod bar {
+    pub struct Placement;
+    pub async fn make_room(_: (i32, i32), _: Option<(i32, i32)>) -> super::Result<Placement> {
+        Ok(Placement)
+    }
     pub fn redraw(_: isize) {}
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +78,15 @@ enum Case {
     Deny,
     Changed,
     Disagree,
+    Auto,
+    Retry,
+    CoarseOffset,
+    NoLocal,
+    AutoTakeover,
+    AutoStop,
+    AutoVoice,
+    AutoChanged,
+    AutoUnverified,
     Human,
     Stop,
     Speak,
@@ -145,8 +158,11 @@ mod shell {
             } else {
                 assert!(!prompt.contains("screen_trajectory"))
             }
-            let mut calls = self.calls.lock().unwrap();
-            calls.push(s);
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(s);
+                calls.len()
+            };
             match role {
                 PLAN => Ok(if SENT.get() == 0 {
                     r#"{"kind":"click","target":"练习按钮"}"#
@@ -154,20 +170,39 @@ mod shell {
                     r#"{"kind":"done"}"#
                 }
                 .into()),
-                OWL => Ok(if self.case == Case::Disagree && calls.len() == 3 {
-                    "[5,50]"
-                } else {
-                    "[500,500]"
+                OWL => {
+                    assert!(image.starts_with(&[255, 216]));
+                    assert_eq!(prompt.contains("局部放大图"), n >= 3);
+                    let p = match self.case {
+                        Case::Disagree if n >= 4 => "[520,500]",
+                        Case::Retry if n == 4 => "[520,500]",
+                        Case::NoLocal if n >= 3 => "NONE",
+                        Case::CoarseOffset if n == 2 => "[520,500]",
+                        _ => "[500,500]",
+                    };
+                    if n == 3
+                        && matches!(
+                            self.case,
+                            Case::AutoTakeover
+                                | Case::AutoStop
+                                | Case::AutoVoice
+                                | Case::AutoChanged
+                        )
+                    {
+                        sleep(Duration::from_millis(60)).await;
+                    }
+                    Ok(p.into())
                 }
-                .into()),
                 VERIFY => {
                     assert_eq!(image, [1]);
-                    Ok(if self.case == Case::Unverified {
-                        r#"{"verified":false}"#
-                    } else {
-                        r#"{"verified":true}"#
-                    }
-                    .into())
+                    Ok(
+                        if matches!(self.case, Case::Unverified | Case::AutoUnverified) {
+                            r#"{"verified":false}"#
+                        } else {
+                            r#"{"verified":true}"#
+                        }
+                        .into(),
+                    )
                 }
                 _ => panic!("unexpected model"),
             }
@@ -179,6 +214,19 @@ async fn exercise(case: Case) {
     let mut clock = Timeline::default();
     assert!(clock.start(true, true));
     clock.microphone(true);
+    let automatic = matches!(
+        case,
+        Case::Auto
+            | Case::Retry
+            | Case::CoarseOffset
+            | Case::NoLocal
+            | Case::AutoTakeover
+            | Case::AutoStop
+            | Case::AutoVoice
+            | Case::AutoChanged
+            | Case::AutoUnverified
+    );
+    assert!(clock.set_skip_review(automatic));
     let mut memory = flow_core::session::SessionManager::default();
     let text = if case == Case::FollowUp {
         let start = clock.record(Event::VoiceStart).unwrap();
@@ -219,7 +267,19 @@ async fn exercise(case: Case) {
         loop {
             sleep(Duration::from_millis(12)).await;
             let mut i = app.lock();
+            if automatic && conn.calls.lock().unwrap().len() == 3 && revision == 1 {
+                match case {
+                    Case::AutoTakeover => GENERATION.set(GENERATION.get() + 1),
+                    Case::AutoStop => i.clock.stop(),
+                    Case::AutoVoice => {
+                        i.clock.record(Event::VoiceStart);
+                    }
+                    Case::AutoChanged => revision += 1,
+                    _ => {}
+                }
+            }
             if let Some(r) = i.review.take() {
+                assert!(!automatic, "unexpected interactive review");
                 assert_eq!(r.id, r.proposal.id);
                 assert!(r.label.contains("练习按钮"));
                 match case {
@@ -271,8 +331,8 @@ async fn exercise(case: Case) {
     let calls = conn.calls.lock().unwrap();
     use Service::*;
     match case {
-        Case::Pass | Case::FollowUp => {
-            assert_eq!(*calls, [Planner, Owl, Owl, Planner, Planner]);
+        Case::Pass | Case::FollowUp | Case::Auto | Case::CoarseOffset => {
+            assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner, Planner]);
             assert!(app.lock().status.contains("复查通过"));
             assert!(
                 app.lock()
@@ -284,16 +344,26 @@ async fn exercise(case: Case) {
                     .contains("复查通过")
             );
         }
-        Case::Unverified => assert_eq!(*calls, [Planner, Owl, Owl, Planner]),
+        Case::Unverified | Case::AutoUnverified => {
+            assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner])
+        }
         Case::ReadOnly | Case::NoHotkey => assert!(calls.is_empty()),
-        Case::Disagree => assert_eq!(*calls, [Planner, Owl, Owl]),
-        _ => assert_eq!(*calls, [Planner, Owl]),
+        Case::Disagree => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Owl]),
+        Case::Retry => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Owl, Planner, Planner]),
+        Case::NoLocal => assert_eq!(*calls, [Planner, Owl, Owl, Owl]),
+        _ => assert_eq!(*calls, [Planner, Owl, Owl]),
     }
     assert_eq!(
         SENT.get(),
         usize::from(matches!(
             case,
-            Case::Pass | Case::FollowUp | Case::Unverified
+            Case::Pass
+                | Case::FollowUp
+                | Case::Unverified
+                | Case::Auto
+                | Case::CoarseOffset
+                | Case::Retry
+                | Case::AutoUnverified
         ))
     );
     assert!(!app.lock().clock.armed(intent));
@@ -321,4 +391,17 @@ simulate!(postcondition_failure_never_retries, Unverified);
 simulate!(
     spoken_options_then_confirm_ground_and_check_the_second,
     FollowUp
+);
+
+simulate!(temporary_mode_skips_review_but_verifies_once, Auto);
+simulate!(coarse_point_is_never_clicked, CoarseOffset);
+simulate!(disagreement_retries_only_grounding, Retry);
+simulate!(no_local_match_never_dispatches, NoLocal);
+simulate!(temporary_mode_stops_on_takeover, AutoTakeover);
+simulate!(temporary_mode_stops_on_voice, AutoVoice);
+simulate!(temporary_mode_stops_on_f8, AutoStop);
+simulate!(temporary_mode_stops_on_geometry_change, AutoChanged);
+simulate!(
+    temporary_mode_never_replays_unverified_click,
+    AutoUnverified
 );

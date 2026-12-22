@@ -61,7 +61,7 @@ jobs:
           Copy-Item target/release/flowdive.exe portable/Flowdive.exe
           node scripts/check.mjs portable portable
           if ($LASTEXITCODE) { exit 1 }
-          $zip = 'artifacts/Flowdive-Windows-x64-alpha3.zip'
+          $zip = 'artifacts/Flowdive-Windows-x64-alpha4.zip'
           Compress-Archive -Path portable/Flowdive.exe -DestinationPath $zip -CompressionLevel Optimal
           if ((Get-Item $zip).Length -gt 30MB) { throw 'Portable ZIP > 30 MiB' }
           Expand-Archive -Path $zip -DestinationPath verified
@@ -71,7 +71,7 @@ jobs:
           "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: Flowdive-Windows-x64-alpha3
+          name: Flowdive-Windows-x64-alpha4
           path: artifacts/*
           if-no-files-found: error
           retention-days: 5

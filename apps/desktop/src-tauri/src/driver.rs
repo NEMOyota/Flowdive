@@ -4,6 +4,7 @@ use crate::{bar, capture::Frame, native_input as input, shell::App};
 use flow_core::{
     Event, Stamp,
     automation::*,
+    grounding::{self, Crop},
     guard::{self, Consent, Proposal, Risk},
     wire::Service,
 };
@@ -77,19 +78,62 @@ impl Task<'_> {
         .await
         .map_err(|_| OLD)?
     }
-    async fn locate(&self, f: &Frame, label: &str) -> Result<Point> {
+    async fn locate(&self, f: &Frame, label: &str, crop: Option<Crop>) -> Result<Point> {
+        let rgb = f.rgb.clone();
+        let dims = f.dims;
+        let jpeg = tokio::task::spawn_blocking(move || match crop {
+            Some(roi) => roi.encode(&rgb),
+            None => grounding::overview(&rgb, dims),
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or("无法准备定位画面")?;
+        if !self.live() {
+            return Err(STALE);
+        }
+        let target = if crop.is_some() {
+            format!(
+                "这是局部放大图，位置描述来自原画面。只按当前局部图的 0 到 999 坐标定位可见控件中心。目标：{label}"
+            )
+        } else {
+            label.to_owned()
+        };
         let r = self
             .link
-            .infer(Service::Owl, &f.jpeg, OWL, label, 48)
+            .infer(Service::Owl, &jpeg, OWL, &target, 48)
             .await?;
-        point(&r)
-    }
-    async fn targets(&self, f: &Frame, step: &Step) -> Result<Vec<Point>> {
-        let mut v = vec![self.locate(f, &step.target).await?];
-        if step.kind == Kind::Drag {
-            v.push(self.locate(f, &step.end).await?)
+        let p = point(&r)?;
+        match crop {
+            Some(roi) => roi.project(p).ok_or(grounding::RANGE),
+            None => Ok(p),
         }
-        Ok(v)
+    }
+    async fn targets(
+        &self,
+        f: &Frame,
+        step: &Step,
+        local: Option<(&[Point], usize)>,
+    ) -> Result<Vec<Point>> {
+        let mut points = Vec::new();
+        for (index, label) in [&step.target, &step.end].into_iter().enumerate() {
+            if index == 1 && step.kind != Kind::Drag {
+                break;
+            }
+            let crop = if let Some((anchors, pass)) = local {
+                Some(Crop::around(f.dims, anchors[index], pass).ok_or(OLD)?)
+            } else {
+                None
+            };
+            let p = self.locate(f, label, crop).await?;
+            if let Some((anchors, _)) = local
+                && !grounding::nearby(anchors[index], p, f.geo.ok_or(OLD)?.surface)
+            {
+                return Err(grounding::UNCERTAIN);
+            }
+            points.push(p);
+        }
+        Ok(points)
     }
     async fn review(&self, proposal: Proposal, label: String) -> Result<Consent> {
         let (accept, rx) = oneshot::channel();
@@ -126,7 +170,49 @@ impl Task<'_> {
         if plan.revision != first.revision || plan.geo != first.geo {
             return Err(input::CHANGED);
         }
-        let points = self.targets(&first, step).await?;
+        let anchors = self.targets(&first, step, None).await?;
+        let refine = matches!(
+            step.kind,
+            Kind::Click | Kind::DoubleClick | Kind::RightClick | Kind::Move | Kind::Drag
+        );
+        let mut pass = 0;
+        let points = if refine {
+            loop {
+                self.app.lock().notice(if pass == 0 {
+                    "局部放大定位"
+                } else {
+                    "换范围重新定位"
+                });
+                let frame = self.recent()?;
+                if frame.revision != first.revision
+                    || frame.geo != first.geo
+                    || frame.dims != first.dims
+                {
+                    return Err(OLD);
+                }
+                let located = self.targets(&frame, step, Some((&anchors, pass))).await;
+                pass += 1;
+                match located {
+                    Ok(v) => {
+                        if !v
+                            .iter()
+                            .all(|&p| same_patch(&frame.rgb, &first.rgb, first.dims, p))
+                        {
+                            return Err(OLD);
+                        }
+                        break v;
+                    }
+                    Err(grounding::UNCERTAIN | grounding::RANGE)
+                        if pass + 1 < grounding::RETRIES =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            anchors.clone()
+        };
         let matches = |a: &Frame, b: &Frame| {
             a.revision == b.revision
                 && a.geo == b.geo
@@ -137,6 +223,11 @@ impl Task<'_> {
         };
         if !matches(plan, &first) || !matches(&first, &self.recent()?) {
             return Err(OLD);
+        }
+        let to = points.get(1).map(|&p| geo.pixel(p)).transpose()?;
+        let _placement = bar::make_room(geo.pixel(points[0])?, to).await?;
+        if !self.live() {
+            return Err(STALE);
         }
         let (local, edit) = geo.inspect(step, points[0])?;
         let mut risk = step.risk(&self.original, &local, edit);
@@ -154,7 +245,8 @@ impl Task<'_> {
             risk,
             text: (step.kind == Kind::Type).then(|| step.text.clone()),
         };
-        let consent = if risk != Risk::Ordinary {
+        let needs_review = risk != Risk::Ordinary && !self.app.lock().clock.skip_review();
+        let consent = if needs_review {
             let label = step.summary();
             if label
                 .chars()
@@ -168,16 +260,42 @@ impl Task<'_> {
         } else {
             None
         };
-        self.app.lock().notice("复核落点");
-        let now = self.app.lock().clock.stamp().ms;
-        let second = self.fresh(now).await?;
-        if !matches(&first, &second) {
-            return Err(OLD);
-        }
-        let check = self.targets(&second, step).await?;
-        if !check.iter().zip(&points).all(|(&a, &b)| close(a, b)) {
-            return Err("两次定位不一致，未执行");
-        }
+        // Only re-run grounding, never replay an input. Keep the exact
+        // proposed point (and any one-shot consent) across independent views.
+        let second = loop {
+            self.app.lock().notice(if pass < 2 {
+                "复核落点"
+            } else {
+                "重新复核 · 未点击"
+            });
+            let now = self.app.lock().clock.stamp().ms;
+            let fresh = self.fresh(now).await?;
+            if !matches(&first, &fresh) {
+                return Err(OLD);
+            }
+            let checked = self
+                .targets(&fresh, step, refine.then_some((&anchors[..], pass)))
+                .await;
+            pass += 1;
+            let retry = refine && pass < grounding::RETRIES;
+            let check = match checked {
+                Ok(v) => v,
+                Err(grounding::UNCERTAIN | grounding::RANGE) if retry => continue,
+                Err(e) => return Err(e),
+            };
+            if check.iter().zip(&points).all(|(&a, &b)| {
+                if refine {
+                    grounding::agree(a, b, geo.surface)
+                } else {
+                    close(a, b)
+                }
+            }) {
+                break fresh;
+            }
+            if !retry {
+                return Err("定位复核不一致，未执行");
+            }
+        };
         let latest = self.recent()?;
         if !matches(&first, &latest)
             || !matches(&second, &latest)
@@ -187,7 +305,6 @@ impl Task<'_> {
         }
         proposal.stamp = latest.at;
         let consent = consent.and_then(|c| c.rechecked(&proposal));
-        let to = points.get(1).map(|&p| geo.pixel(p)).transpose()?;
         let from = {
             let mut i = self.app.lock();
             if self.serial != input::serial() || !i.automation {

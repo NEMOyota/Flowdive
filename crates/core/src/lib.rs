@@ -53,6 +53,7 @@ pub struct Timeline {
     utterance: u64,
     speaking: bool,
     held: bool,
+    skip_review: bool,
     task: Option<Stamp>,
     events: VecDeque<(Stamp, Event)>,
     last_action: u64,
@@ -72,6 +73,7 @@ impl Default for Timeline {
             utterance: 0,
             speaking: false,
             held: true,
+            skip_review: false,
             task: None,
             events: VecDeque::new(),
             last_action: 0,
@@ -100,11 +102,24 @@ impl Timeline {
     }
     pub fn stop(&mut self) {
         self.mode = Mode::Waiting;
+        self.skip_review = false;
         self.session += 1;
         self.mic = false;
         self.speaking = false;
         self.invalidate();
         self.events.clear()
+    }
+    /// Local UI only. A policy change revokes outstanding proposals even in the same Flow.
+    pub fn set_skip_review(&mut self, enabled: bool) -> bool {
+        if enabled && self.mode != Mode::Flow {
+            return false;
+        }
+        self.invalidate();
+        self.skip_review = enabled;
+        true
+    }
+    pub fn skip_review(&self) -> bool {
+        self.mode == Mode::Flow && self.skip_review
     }
     pub fn select(&mut self, scope: Scope) {
         self.scope = scope;
@@ -254,6 +269,7 @@ impl Timeline {
 
 pub mod automation;
 pub mod echo;
+pub mod grounding;
 pub mod lifecycle;
 
 pub mod live;

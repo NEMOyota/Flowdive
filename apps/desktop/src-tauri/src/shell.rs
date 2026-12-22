@@ -75,6 +75,8 @@ pub struct View {
     pub scope: String,
     pub connected: bool,
     pub configured: bool,
+    pub flow_session: u64,
+    pub skip_review: bool,
     pub services: [bool; 4],
     pub status: String,
     pub history: Vec<String>,
@@ -197,6 +199,8 @@ impl Inner {
             automation: self.automation,
             busy: self.busy,
             review: self.review.as_ref().map(|r| (r.id, r.label.clone())),
+            flow_session: self.clock.stamp().session,
+            skip_review: self.clock.skip_review(),
             services: self.link.as_ref().map_or([false; 4], |c| c.healthy),
             status: self.status.clone(),
             history: self.history.iter().cloned().collect(),
@@ -579,6 +583,7 @@ impl App {
         let mut i = self.lock();
         let mic = i.clock.mic;
         let scope = i.clock.scope;
+        i.clock.set_skip_review(false);
         i.clock.select(scope);
         i.stop_media();
         i.history.clear();
@@ -687,6 +692,9 @@ fn settings(state: tauri::State<'_, Arc<App>>, automation: bool, scene: Scene) {
     i.clock.invalidate();
     i.clear_review();
     i.automation = automation;
+    if !automation {
+        i.clock.set_skip_review(false);
+    }
     if i.scene != scene {
         i.scene = scene;
         let replies = i.clock.replies;
@@ -697,6 +705,29 @@ fn settings(state: tauri::State<'_, Arc<App>>, automation: bool, scene: Scene) {
     } else {
         "只读观察 · 不执行操作"
     });
+}
+#[tauri::command]
+fn temporary_review_mode(
+    state: tauri::State<'_, Arc<App>>,
+    enabled: bool,
+    session: u64,
+) -> Result<(), &'static str> {
+    let mut i = state.lock();
+    if i.clock.stamp().session != session || i.clock.mode != Mode::Flow || !i.automation {
+        return Err("请先开启 Flow 和电脑操作");
+    }
+    if enabled && (i.busy || i.review.is_some() || !i.hotkey || !i.raw || !i.exclude) {
+        return Err("请在操作结束且接管保护就绪后开启");
+    }
+    native_input::cancel();
+    i.clear_review();
+    i.clock.set_skip_review(enabled);
+    i.notice(if enabled {
+        "本轮免确认 · F8 急停"
+    } else {
+        "已恢复人工确认"
+    });
+    Ok(())
 }
 #[tauri::command]
 fn control(state: tauri::State<'_, Arc<App>>, action: String) {
@@ -828,6 +859,7 @@ pub fn launch() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             settings,
+            temporary_review_mode,
             sources,
             select_source,
             control,

@@ -304,3 +304,36 @@ fn wrong_foreground_in_window_is_blocked_even_on_unchanged_frame() {
     let (mut t, p) = prepared(Scope::Window { hwnd: 99, pid: 403 });
     assert!(validate(&mut t, &p, p.surface, true, None).is_none());
 }
+
+#[test]
+fn temporary_review_setting_is_local_and_expires_on_stop() {
+    let mut clock = Timeline::default();
+    assert!(!clock.set_skip_review(true));
+    assert!(clock.start(true, true));
+    assert!(!clock.skip_review());
+    assert!(clock.set_skip_review(true));
+    assert!(!clock.armed(clock.stamp()));
+    assert!(clock.skip_review());
+    clock.stop();
+    assert!(!clock.skip_review());
+    assert!(clock.start(true, true));
+    assert!(!clock.skip_review());
+}
+#[test]
+fn changing_review_policy_never_revives_pending_actions() {
+    let (mut clock, mut p) = prepared(Scope::default());
+    p.risk = Risk::Send;
+    assert!(clock.set_skip_review(true));
+    assert!(validate(&mut clock, &p, p.surface, true, None).is_none());
+    let s = clock.record(Event::Typed("填写 张三".into())).unwrap();
+    assert!(clock.authorize(s));
+    p.stamp = s;
+    let mut forged = p.clone();
+    forged.text = Some("李四".into());
+    assert!(validate(&mut clock, &forged, p.surface, true, None).is_none());
+    assert!(validate(&mut clock, &p, p.surface, true, None).is_some());
+    assert!(validate(&mut clock, &p, p.surface, true, None).is_none());
+    p.id += 1;
+    assert!(clock.set_skip_review(false));
+    assert!(validate(&mut clock, &p, p.surface, true, None).is_none());
+}

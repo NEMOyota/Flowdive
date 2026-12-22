@@ -36,6 +36,7 @@ import {
   type Scene,
   audioStatus,
   serviceStatus,
+  canChangeReview,
   usage,
   type View,
 } from "./state";
@@ -371,10 +372,28 @@ function App() {
                 <i />
               </button>
             </div>
-            <p className="summary">
-              移动鼠标或按键即可接管。敏感操作需在顶部确认一次，按 F8
-              立即停止共享。
-            </p>
+            <div className="review-setting flex items-center gap-3" data-skip={v.skip_review}>
+              <div>
+                临时免确认
+                <small>{v.skip_review
+                  ? "含发送、删除等敏感操作。停止 Flow 后恢复。"
+                  : v.mode !== "Flow" || !v.automation
+                    ? "开启 Flow 和电脑操作后可用，仅限本轮。"
+                    : "开启后，发送、删除等操作也不会再询问。"}</small>
+              </div>
+              <button
+                type="button"
+                className="switch ml-auto"
+                aria-label="临时免确认"
+                role="switch"
+                aria-checked={v.skip_review}
+                disabled={!native || busy || !canChangeReview(v)}
+                onClick={() => void run("temporary_review_mode", {
+                  enabled: !v.skip_review, session: v.flow_session,
+                })}
+              ><i /></button>
+            </div>
+            <small className="takeover-note">移动鼠标或按键接管，F8 急停并停止共享。</small>
             <h2>音频场景</h2>
             <div className="scenes" role="group" aria-label="音频场景">
               {(
@@ -567,8 +586,8 @@ function App() {
       </section>
       <footer className="flex items-center gap-1.5">
         <ShieldCheck size={14} />
-        {v.automation ? "需明确指令" : "只读观察"} <span>·</span> F8 急停
-        <span className="ml-auto">v0.3.0 α3</span>
+        {v.skip_review ? "本轮免确认" : v.automation ? "需明确指令" : "只读观察"} <span>·</span> F8 急停
+        <span className="ml-auto">v0.3.0 α4</span>
       </footer>
     </main>
   );

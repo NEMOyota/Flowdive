@@ -278,9 +278,10 @@ fn capture(
             }
             let bytes =
                 std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h - 1) + 4 * w);
-            let div = w.max(h).max(1280);
-            let sw = (w * 1280 / div).max(1);
-            let sh = (h * 1280 / div).max(1);
+            // Retain local detail for on-demand grounding. Background requests still use the small JPEG.
+            let div = w.max(h).max(1920);
+            let sw = (w * 1920 / div).max(1);
+            let sh = (h * 1920 / div).max(1);
             let mut rgb = Vec::with_capacity(sw * sh * 3);
             let mut key = Vec::new();
             for y in 0..sh {

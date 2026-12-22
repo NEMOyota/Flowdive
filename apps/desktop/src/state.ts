@@ -34,6 +34,8 @@ export type View = {
   count: number;
   default_replies: boolean;
   automation: boolean;
+  flow_session: number;
+  skip_review: boolean;
   busy: boolean;
   scene: Scene;
   diag: {
@@ -78,6 +80,8 @@ export const blank: View = {
   count: 0,
   default_replies: true,
   automation: true,
+  flow_session: 0,
+  skip_review: false,
   busy: false,
   scene: "auto",
   diag: {
@@ -146,3 +150,7 @@ export function serviceStatus(v: View, index: number) {
   const size = ctx % 1024 === 0 ? ctx / 1024 + "K" : String(ctx);
   return "在线 · " + size + " 上下文";
 }
+
+export const canChangeReview = (v: View) =>
+  v.connected && v.mode === "Flow" && v.automation &&
+  (v.skip_review || (v.ready && !v.busy));

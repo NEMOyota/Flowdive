@@ -366,9 +366,9 @@ impl Step {
     }
 }
 pub fn point(raw: &str) -> Result<Point> {
-    let p: Point = serde_json::from_str(raw.trim()).map_err(|_| "目标不明确，未操作")?;
+    let p: Point = serde_json::from_str(raw.trim()).map_err(|_| crate::grounding::UNCERTAIN)?;
     if p.iter().any(|&v| v > 999) {
-        return Err("定位超过画面范围");
+        return Err(crate::grounding::RANGE);
     }
     Ok(p)
 }
