@@ -1,5 +1,6 @@
 export type Scene = "auto" | "headset" | "speaker";
-export type Tab = "memory" | "control" | "settings" | "sources" | "history" | "type";
+export type Tab =
+  "memory" | "control" | "settings" | "sources" | "history" | "type";
 export type Metrics = {
   session_id: string;
   connected: boolean;
@@ -17,6 +18,7 @@ export type View = {
   ctx_configured: boolean;
   rollover_at: number;
   owl_ctx: number | null;
+  planner_ctx: number | null;
   memory_id: number;
   goal: string;
   turns: number;
@@ -26,13 +28,17 @@ export type View = {
   ready: boolean;
   hotkey: boolean;
   scope: string;
+  window_bound: boolean;
   connected: boolean;
+  local: boolean;
   configured: boolean;
   services: boolean[];
   status: string;
   history: string[];
   count: number;
-  default_replies: boolean;
+  duplex: boolean;
+  transcript: string;
+  asr_pending: number;
   automation: boolean;
   flow_session: number;
   skip_review: boolean;
@@ -52,6 +58,7 @@ export const blank: View = {
   ctx_configured: false,
   rollover_at: 6200,
   owl_ctx: null,
+  planner_ctx: null,
   memory_id: 0,
   turns: 0,
   goal: "",
@@ -68,17 +75,21 @@ export const blank: View = {
   },
   mode: "Waiting",
   mic: false,
-  replies: true,
+  replies: false,
   ready: false,
   hotkey: false,
   scope: "primary",
+  window_bound: false,
   connected: false,
+  local: true,
   configured: false,
   services: [false, false, false, false],
-  status: "等待连接",
+  status: "请选择练习窗口",
   history: [],
   count: 0,
-  default_replies: true,
+  duplex: false,
+  transcript: "",
+  asr_pending: 0,
   automation: true,
   flow_session: 0,
   skip_review: false,
@@ -93,9 +104,16 @@ export const blank: View = {
     delay_ms: 0,
   },
 };
+export const hasTarget = (v: View) =>
+  v.scope.startsWith("w")
+    ? v.window_bound && (v.local || v.connected)
+    : v.connected;
+export const canStart = (v: View) =>
+  v.mode === "Waiting" && v.ready && !v.busy && hasTarget(v);
 export const canType = (v: View, text: string) =>
   v.mode === "Flow" &&
-  v.connected &&
+  hasTarget(v) &&
+  (v.connected || v.automation) &&
   v.ready &&
   text.trim().length > 0 &&
   !/[\u0000-\u001f\u007f]/.test(text) &&
@@ -114,13 +132,25 @@ export const stateTitle = (v: View) =>
       ? "执行中"
       : v.automation
         ? "等待指令"
-        : "只读观察"
+        : v.local
+          ? v.mic
+            ? "仅转写"
+            : "操作已关"
+          : "只读观察"
     : v.connected
       ? "已连接"
-      : "等待连接";
+      : v.window_bound
+        ? "窗口已选"
+        : "本机待命";
 export const validTab = (t: string): t is Tab => tabs.includes(t as Tab);
 export function audioStatus(v: View) {
   if (v.mode !== "Flow" || !v.mic) return "开启 Flow 和麦克风后显示实时状态";
+  if (!v.duplex) {
+    const engine = v.local ? "Windows 本机" : "Paraformer";
+    return (
+      engine + (v.asr_pending > 0 ? " · 正在转写" : " · 仅识别，不播放回答")
+    );
+  }
   const d = v.diag;
   if (d.scene === "auto") return "正在初始化音频…";
   const name = d.scene === "headset" ? "耳机" : "外放";
@@ -133,11 +163,15 @@ export function audioStatus(v: View) {
   ].join(" · ");
 }
 
-export function usage(m: Metrics, window: Pick<View, "mini_ctx" | "rollover_at"> = blank) {
+export function usage(
+  m: Metrics,
+  window: Pick<View, "mini_ctx" | "rollover_at"> = blank,
+) {
   const length = m.kv_cache_length;
   return {
     text: length == null ? "等待读数" : length + " / " + window.mini_ctx,
-    percent: length == null ? null : Math.round((length / window.mini_ctx) * 100),
+    percent:
+      length == null ? null : Math.round((length / window.mini_ctx) * 100),
     high: length != null && length >= window.rollover_at,
   };
 }
@@ -145,12 +179,14 @@ export function usage(m: Metrics, window: Pick<View, "mini_ctx" | "rollover_at">
 export function serviceStatus(v: View, index: number) {
   if (!v.services[index]) return "不可用";
   if (index === 1 && !v.ctx_configured) return "在线 · 默认 8K";
-  const ctx = index === 1 ? v.mini_ctx : index === 2 ? v.owl_ctx : null;
+  const ctx = [v.planner_ctx, v.mini_ctx, v.owl_ctx][index];
   if (!ctx) return "在线";
   const size = ctx % 1024 === 0 ? ctx / 1024 + "K" : String(ctx);
   return "在线 · " + size + " 上下文";
 }
 
 export const canChangeReview = (v: View) =>
-  v.connected && v.mode === "Flow" && v.automation &&
+  hasTarget(v) &&
+  v.mode === "Flow" &&
+  v.automation &&
   (v.skip_review || (v.ready && !v.busy));

@@ -1,8 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[cfg(windows)]
+mod access;
+#[cfg(windows)]
 mod bar;
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod pcm;
+#[cfg(windows)]
+mod sapi;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
@@ -18,6 +24,8 @@ fn main() {
 }
 #[cfg(windows)]
 mod driver;
+#[cfg(windows)]
+mod local_driver;
 #[cfg(windows)]
 mod native_input;
 

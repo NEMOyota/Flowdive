@@ -182,7 +182,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         219..=296 => app.toggle(),
                         297..=375 => app.panel("sources"),
                         376..=414 => app.audio(true),
-                        415..=454 => app.audio(false),
+                        415..=454 if app.view().duplex => app.audio(false),
+                        415..=454 => app.panel("control"),
                         455..=496 => app.panel("type"),
                         497..=548 => app.stop("F8 · 已急停"),
                         _ => app.panel("settings"),
@@ -327,6 +328,10 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
         label(
             if v.skip_review {
                 "■ 免确认"
+            } else if v.local && active {
+                "■ 本机"
+            } else if v.local {
+                "▶ 本机"
             } else if active {
                 "■ Flow"
             } else {
@@ -340,7 +345,9 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
             true,
         )?;
         label(
-            if v.scope.starts_with('w') {
+            if v.local && !v.window_bound {
+                "选窗口"
+            } else if v.scope.starts_with('w') {
                 "窗口 ﹀"
             } else {
                 "桌面 ﹀"
@@ -352,16 +359,32 @@ fn paint(h: HWND, dc: HDC, v: &View) -> Result<()> {
             font,
             true,
         )?;
+        if v.duplex {
+            label(
+                if v.replies { "\u{e767}" } else { "\u{e74f}" },
+                416.,
+                456.,
+                if v.replies { green } else { muted },
+                18.,
+                icon,
+                true,
+            )?;
+        } else {
+            label(
+                "识别",
+                416.,
+                456.,
+                if v.mic { green } else { muted },
+                12.,
+                font,
+                true,
+            )?;
+        }
         for (start, glyph, tint) in [
             (
                 376.,
                 if v.mic { "\u{e720}" } else { "\u{ec54}" },
                 if v.mic { green } else { muted },
-            ),
-            (
-                416.,
-                if v.replies { "\u{e767}" } else { "\u{e74f}" },
-                if v.replies { green } else { muted },
             ),
             (456., "\u{e765}", ink),
             (549., "\u{e713}", ink),

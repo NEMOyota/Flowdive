@@ -1,36 +1,308 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-<title>Flowdive · 离线练习</title>
-<style>
-*{box-sizing:border-box}body{margin:0;color:#16353b;background:#f4f8f7;font:17px/1.6 'Segoe UI','Microsoft YaHei',sans-serif}
-main{margin:12vh auto 6vh;max-width:740px;padding:0 20px}h1{font-size:31px;margin:10px 0}small{color:#567078}
-section{border:1px solid #d8e6e4;background:white;border-radius:20px;margin:19px 0;padding:24px}
-button,input{font:inherit;border-radius:12px;padding:12px 20px}button{border:none;background:#1964ca;color:white;cursor:pointer;font-weight:600}
-#reset{color:#335257;background:#ebf3f3}#confirm{background:#9c4a20}
-input{display:block;width:100%;border:2px solid #ccdcd9;margin:8px 0 20px}
-input:focus{outline:3px solid #97eedc;border-color:#008770}
-output{color:#007560;display:block;font-weight:bold;margin-top:18px}
-div{display:flex;flex-wrap:wrap;gap:12px}
-</style>
-<main>
-<small>FLOWDIVE　 /　 本地练习</small>
-<h1>试试点击和中文输入</h1>
-<p>本页不会联网、发送内容或保存记录。开启 Flow 后，助手仍会按你的共享设置传输画面。</p>
-<section>
-<label for="name">练习姓名</label><input id="name" autocomplete="off" placeholder="在这里输入虚构的名字">
-<div><button id="blue">蓝色按钮</button><button id="confirm">模拟发送</button><button id="reset">重置</button></div>
-<output id="result" aria-live="polite">等待第一次点击</output>
-</section>
-<small>请勿在练习中填写真实身份或账号信息。按 F8 可停止 Flow。</small>
-</main>
-<script>
-const el=id=>document.getElementById(id);
-let n=0;
-el('blue').onclick=()=>{el('result').textContent='已点击蓝色按钮 '+(++n)+' 次'};
-el('confirm').onclick=()=>{el('result').textContent='模拟完成 · 没有发出数据'};
-el('reset').onclick=()=>{n=0;el('name').value='';el('result').textContent='等待第一次点击'};
-</script>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+    />
+    <title>Flowdive · 离线练习</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #edf4f2;
+        --surface: white;
+        --line: #dbe8e5;
+        --ink: #142f38;
+        --muted: #54706f;
+        --tint: #e4f5ee;
+        --accent: #006653;
+        --neutral: #eaf0f3;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--bg);
+        font:
+          16px/1.65 "Segoe UI",
+          "Microsoft YaHei UI",
+          sans-serif;
+      }
+      main {
+        margin: clamp(24px, 10vh, 110px) auto 24px;
+        max-width: 808px;
+        padding: 0 28px;
+      }
+      header,
+      .actions,
+      .result,
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      header {
+        font-size: 19px;
+        font-weight: 650;
+        letter-spacing: -0.4px;
+      }
+      .logo {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        background: #142e36;
+        border-radius: 11px;
+        width: 36px;
+        height: 36px;
+      }
+      .logo i {
+        display: block;
+        width: 3px;
+        background: #91f0d7;
+        transform: skew(-8deg);
+        border-radius: 2px;
+      }
+      .logo i:nth-child(1) {
+        height: 11px;
+      }
+      .logo i:nth-child(2) {
+        height: 19px;
+      }
+      .logo i:nth-child(3) {
+        height: 24px;
+      }
+      .logo i:nth-child(4) {
+        height: 14px;
+      }
+      header small {
+        font-size: 13px;
+        letter-spacing: 0;
+        font-weight: 500;
+        background: var(--tint);
+        color: var(--accent);
+        padding: 3px 11px;
+        border-radius: 18px;
+      }
+      h1 {
+        font-size: clamp(25px, 4vw, 34px);
+        line-height: 1.25;
+        letter-spacing: -0.8px;
+        margin: 22px 0 8px;
+      }
+      p,
+      footer {
+        color: var(--muted);
+        font-size: 14px;
+        margin: 7px 0;
+      }
+      section {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        margin: 22px 0 16px;
+        padding: 24px 28px;
+        box-shadow: 0 6px 18px #0d453909;
+      }
+      label {
+        display: block;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      button,
+      input {
+        font: inherit;
+        border-radius: 11px;
+      }
+      button {
+        border: none;
+        background: #165cc3;
+        color: white;
+        cursor: pointer;
+        font-weight: 600;
+        padding: 11px 22px;
+      }
+      button:hover {
+        filter: brightness(1.08);
+      }
+      #reset {
+        color: var(--ink);
+        background: var(--neutral);
+        margin-left: auto;
+      }
+      #confirm {
+        color: #954a14;
+        background: #fff1dc;
+      }
+      input {
+        display: block;
+        width: 100%;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--ink);
+        margin: 8px 0 18px;
+        padding: 11px 14px;
+      }
+      :focus-visible,
+      input:focus {
+        outline: 3px solid #1bbfa97a;
+        outline-offset: 3px;
+      }
+      .actions {
+        flex-wrap: wrap;
+      }
+      .result {
+        border-top: 1px solid var(--line);
+        margin-top: 23px;
+        padding-top: 18px;
+        min-height: 54px;
+      }
+      output {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      #count {
+        margin-left: auto;
+        color: var(--accent);
+        background: var(--tint);
+        border-radius: 8px;
+        padding: 3px 12px;
+        font-size: 14px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      footer {
+        align-items: baseline;
+        font-size: 13px;
+      }
+      kbd {
+        background: var(--surface);
+        color: var(--ink);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 1px 6px;
+        font: 600 13px "Segoe UI";
+      }
+      @media (max-width: 575px) {
+        main {
+          padding: 0 16px;
+        }
+        section {
+          padding: 17px;
+        }
+        button {
+          font-size: 15px;
+          padding: 10px 13px;
+        }
+        .actions {
+          gap: 7px;
+        }
+        .result {
+          font-size: 14px;
+          flex-wrap: wrap;
+        }
+        #reset {
+          margin-left: 0;
+        }
+      }
+      @media (max-height: 640px) {
+        main {
+          margin-top: 28px;
+        }
+        h1 {
+          font-size: 27px;
+          margin-top: 14px;
+        }
+        section {
+          margin-top: 16px;
+          padding-block: 16px;
+        }
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #101d22;
+          --surface: #192d33;
+          --ink: #edf8fa;
+          --line: #335053;
+          --muted: #adc2c7;
+          --tint: #123f3b;
+          --accent: #82e4c6;
+          --neutral: #2d444b;
+        }
+        #confirm {
+          color: #ffd6ad;
+          background: #51341d;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span
+        >Flowdive <small>离线练习</small>
+      </header>
+      <h1>试试点击和中文输入</h1>
+      <p>
+        选中这个浏览器窗口并开启本机
+        Flow。从悬浮条的键盘输入「点击蓝色按钮」，确认后检查计数。
+      </p>
+      <section>
+        <label for="name">练习姓名</label>
+        <input
+          id="name"
+          autocomplete="off"
+          maxlength="120"
+          placeholder="请用虚构的名字"
+          aria-label="练习姓名"
+        />
+        <div class="actions">
+          <button id="blue" type="button">蓝色按钮</button>
+          <button id="confirm" type="button">模拟发送</button>
+          <button id="reset" type="button">重置</button>
+        </div>
+        <div class="result">
+          <output id="result" aria-live="polite">等待第一次点击</output>
+          <span id="count" role="status" aria-label="Flowdive 练习计数 0"
+            >0 次</span
+          >
+        </div>
+      </section>
+      <p>
+        再试「点击练习姓名框并输入“小雨”」或「新建标签页」。看见多次确认时，请逐步核对。
+      </p>
+      <footer>
+        <kbd>F8</kbd
+        ><span
+          >随时停止
+          Flow。练习页本身不联网、不提交数据。工作站模式会共享所选画面。</span
+        >
+      </footer>
+    </main>
+    <script>
+      const el = (id) => document.getElementById(id);
+      let n = 0;
+      function count(next) {
+        n = next;
+        el("count").textContent = n + " 次";
+        el("count").setAttribute("aria-label", "Flowdive 练习计数 " + n);
+      }
+      el("blue").onclick = () => {
+        count(n + 1);
+        el("result").textContent = "已点击蓝色按钮 " + n + " 次";
+      };
+      el("confirm").onclick = () => {
+        el("result").textContent = "模拟完成 · 没有发出数据";
+      };
+      el("reset").onclick = () => {
+        count(0);
+        el("name").value = "";
+        el("result").textContent = "等待第一次点击";
+      };
+    </script>
+  </body>
 </html>

@@ -59,6 +59,7 @@ pub struct Connection {
     pub models: [Option<String>; 2],
     pub healthy: [bool; 4],
     pub mini_ctx: Option<u64>,
+    pub planner_ctx: Option<u64>,
     pub owl_ctx: Option<u64>,
 }
 fn parse_key(raw: &[u8]) -> Outcome<Zeroizing<String>> {
@@ -171,6 +172,7 @@ impl Connection {
             ssh,
             key,
             mini_ctx,
+            planner_ctx: None,
             owl_ctx: None,
             models: [None, None],
             healthy: [false; 4],
@@ -182,6 +184,7 @@ impl Connection {
             c.health(Service::Transcript)
         );
         c.healthy = [a.is_some(), b.is_some(), d.is_some(), e.is_some()];
+        c.planner_ctx = a.as_ref().and_then(|(_, ctx)| *ctx);
         c.owl_ctx = d.as_ref().and_then(|(_, ctx)| *ctx);
         c.models = [a.map(|(m, _)| m), d.map(|(m, _)| m)];
         Ok(c)

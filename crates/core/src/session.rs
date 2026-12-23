@@ -14,32 +14,8 @@ fn clip(s: &str, n: usize) -> String {
 }
 fn cleaned(s: &str, n: usize) -> String {
     // Treat all model/user text as data. Never allow a chat template delimiter in a reseed.
-    let lower = s.to_lowercase();
-    if [
-        "密码",
-        "口令",
-        "私钥",
-        "密钥",
-        "验证码",
-        "令牌",
-        "password",
-        "passphrase",
-        "private key",
-        "secret",
-        "token",
-        "api key",
-        "apikey",
-        "api_key",
-        "api-key",
-        "authorization",
-        "bearer ",
-        "sk-",
-        "ghp_",
-        "github_pat_",
-        "ssh://",
-    ]
-    .iter()
-    .any(|v| lower.contains(v))
+    if crate::local::credential(s)
+        || s.to_lowercase().contains("ssh://")
         || s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/'))
             .any(|part| part.len() >= 28)
     {
@@ -74,9 +50,10 @@ pub struct TaskLedger {
     pub status: String,
     task_id: Option<u64>,
 }
-#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Paraformer,
+    WindowsSpeech,
     Typed,
 }
 #[derive(Serialize)]
@@ -95,6 +72,10 @@ pub struct Turn {
     utterance: u64,
     #[serde(skip)]
     fragment: String,
+    // Only for the local panel. Passive dictation must not reach future
+    // questions, companion reseeds or the rolling summary.
+    #[serde(skip)]
+    preview: String,
 }
 #[derive(Default, Serialize)]
 #[serde(transparent)]
@@ -188,18 +169,46 @@ impl SessionManager {
             task_id: s.turn,
             utterance: s.utterance,
             fragment: String::new(),
+            preview: String::new(),
         });
     }
     pub fn voice_start(&mut self, s: Stamp) {
-        self.insert(s, Source::Paraformer);
+        self.start_recognition(s, Source::Paraformer)
+    }
+    pub fn start_recognition(&mut self, s: Stamp, source: Source) {
+        if source == Source::Typed {
+            return;
+        }
+        self.insert(s, source);
         self.latest_voice = Some(s.utterance);
+    }
+    pub fn last_transcript(&self) -> &str {
+        self.turns
+            .0
+            .iter()
+            .rev()
+            .find(|t| t.source != Source::Typed && (!t.preview.is_empty() || !t.user.is_empty()))
+            .map_or("", |t| {
+                if t.user.is_empty() {
+                    &t.preview
+                } else {
+                    &t.user
+                }
+            })
+    }
+    pub fn preview_transcript(&mut self, s: Stamp, text: &str) {
+        if let Some(t) = self.voice_mut(s.utterance)
+            && t.window == s.session
+        {
+            t.preview = cleaned(text, 160)
+        }
     }
     fn voice_mut(&mut self, utterance: u64) -> Option<&mut Turn> {
         self.turns
             .0
             .iter_mut()
             .rev()
-            .find(|t| t.source == Source::Paraformer && t.utterance == utterance)
+            .find(|t| t.source != Source::Typed && t.utterance == utterance)
     }
     // Late recognition may fill an existing slot, never start a new task.
     pub fn transcript(&mut self, s: Stamp, text: &str) {
@@ -209,7 +218,7 @@ impl SessionManager {
     }
     pub fn record(&mut self, s: Stamp, source: Source, text: &str) {
         let user = cleaned(text, 4096);
-        if source == Source::Paraformer
+        if source != Source::Typed
             && let Some(t) = self.voice_mut(s.utterance)
         {
             t.user = user.clone();

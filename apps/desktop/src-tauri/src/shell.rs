@@ -31,6 +31,7 @@ pub struct App {
 }
 pub struct Inner {
     pub clock: Timeline,
+    pub selected_instance: Option<u64>,
     pub memory: SessionManager,
     pub live: Voice,
     network: Option<Job>,
@@ -45,13 +46,14 @@ pub struct Inner {
     pub scene: Scene,
     pub diag: Diagnostics,
     host: String,
+    saved_host: Option<std::path::PathBuf>,
     workers: Vec<std::thread::JoinHandle<()>>,
     history: VecDeque<String>,
     count: u64,
     link: Option<Arc<Connection>>,
     login_id: u64,
     drawer: bool,
-    default_replies: bool,
+    duplex: bool,
     pub video: Option<watch::Receiver<Option<Frame>>>,
     events: Option<mpsc::Sender<Packet>>,
     jobs: Vec<Job>,
@@ -67,13 +69,16 @@ pub struct View {
     pub mini_ctx: u64,
     pub ctx_configured: bool,
     pub rollover_at: u64,
+    pub planner_ctx: Option<u64>,
     pub owl_ctx: Option<u64>,
     pub mic: bool,
     pub replies: bool,
     pub ready: bool,
     pub hotkey: bool,
     pub scope: String,
+    pub window_bound: bool,
     pub connected: bool,
+    pub local: bool,
     pub configured: bool,
     pub flow_session: u64,
     pub skip_review: bool,
@@ -81,7 +86,9 @@ pub struct View {
     pub status: String,
     pub history: Vec<String>,
     pub count: u64,
-    pub default_replies: bool,
+    pub duplex: bool,
+    pub transcript: String,
+    pub asr_pending: usize,
     pub automation: bool,
     pub busy: bool,
     pub scene: Scene,
@@ -90,16 +97,17 @@ pub struct View {
     pub review: Option<(u64, String)>,
 }
 impl Inner {
-    fn new(pref: bool) -> Self {
+    fn new() -> Self {
         Self {
             clock: Timeline::default(),
+            selected_instance: None,
             memory: Default::default(),
             live: Default::default(),
             network: None,
             hotkey: false,
             exclude: false,
             raw: false,
-            status: "等待连接".into(),
+            status: "请选择练习窗口".into(),
             bar: 0,
             automation: true,
             busy: false,
@@ -108,12 +116,13 @@ impl Inner {
             diag: Diagnostics::default(),
             workers: vec![],
             host: String::new(),
+            saved_host: None,
             history: VecDeque::new(),
             count: 0,
             link: None,
             login_id: 0,
             drawer: false,
-            default_replies: pref,
+            duplex: false,
             video: None,
             events: None,
             jobs: vec![],
@@ -129,6 +138,24 @@ impl Inner {
         self.history.push_front(text);
         self.history.truncate(12);
         bar::redraw(self.bar);
+    }
+    /// A valid transcript can be displayed without becoming an instruction
+    /// or a question for the workstation's vision model.
+    pub(crate) fn record_speech(&mut self, stamp: Stamp, serial: u64, text: &str) -> bool {
+        if !self.clock.same_utterance(stamp) || !self.clock.same_turn(stamp) {
+            return false;
+        }
+        // Only submit() may promote a result into shared task memory.
+        self.memory.preview_transcript(stamp, text);
+        if !self.automation && !self.duplex {
+            self.notice("已转写 · 请在控制面板查看");
+            return false;
+        }
+        if !self.clock.current(stamp) || serial != native_input::serial() {
+            self.notice("已接管 · 仅保留识别结果");
+            return false;
+        }
+        true
     }
     pub fn clear_review(&mut self) {
         native_input::reviewing(false);
@@ -166,6 +193,8 @@ impl Inner {
     }
     fn stop(&mut self, msg: &str) {
         self.clock.stop();
+        self.clock.replies = false;
+        self.duplex = false;
         self.stop_media();
         self.history.clear();
         self.notice(msg)
@@ -177,6 +206,7 @@ impl Inner {
             mini_ctx,
             ctx_configured: configured.is_some(),
             rollover_at: rollover_at(mini_ctx),
+            planner_ctx: self.link.as_ref().and_then(|link| link.planner_ctx),
             owl_ctx: self.link.as_ref().and_then(|link| link.owl_ctx),
             mode: self.clock.mode,
             memory_id: self.memory.id(),
@@ -187,13 +217,15 @@ impl Inner {
             replies: self.clock.replies,
             hotkey: self.hotkey,
             ready: self.hotkey && self.exclude && self.raw,
+            window_bound: self.selected_instance.is_some(),
             scope: match self.clock.scope {
                 Scope::Monitor(0) => "primary".into(),
                 Scope::Monitor(n) => format!("m{n}"),
                 Scope::Window { hwnd, pid } => format!("w{hwnd}-{pid}"),
             },
             connected: self.link.as_ref().is_some_and(|c| c.alive()),
-            configured: !self.host.is_empty(),
+            local: self.link.is_none(),
+            configured: !self.host.is_empty() || self.saved_host.is_some(),
             scene: self.scene,
             diag: self.diag,
             automation: self.automation,
@@ -205,7 +237,9 @@ impl Inner {
             status: self.status.clone(),
             history: self.history.iter().cloned().collect(),
             count: self.count,
-            default_replies: self.default_replies,
+            duplex: self.duplex,
+            transcript: self.memory.last_transcript().chars().take(160).collect(),
+            asr_pending: self.live.pending_asr,
         }
     }
 }
@@ -409,28 +443,66 @@ impl App {
         }
         let mut i = self.lock();
         if i.clock.mode == Mode::Flow {
-            i.stop("已停止共享");
+            i.stop("已停止 Flow");
             return;
+        }
+        if let Err(reason) = self.start(&mut i) {
+            i.notice(reason);
+            let select = i.link.is_none() && i.selected_instance.is_none();
+            drop(i);
+            if select {
+                self.panel("sources");
+            }
+        }
+    }
+    fn start(self: &Arc<Self>, i: &mut Inner) -> Result<(), &'static str> {
+        if self.exit.closing() || i.clock.mode != Mode::Waiting {
+            return Err("会话已变化，请重试");
         }
         let ready = i.hotkey && i.raw;
         let excluded = i.exclude;
-        if !i.link.as_ref().is_some_and(|c| c.alive()) {
-            drop(i);
-            self.panel("settings");
-            return;
+        if i.link.as_ref().is_some_and(|c| !c.alive()) {
+            i.stop("SSH 已断开，请重新连接");
+            i.link = None;
+            return Err("SSH 已断开，请重新连接");
+        }
+        if (i.link.is_none() || matches!(i.clock.scope, Scope::Window { .. }))
+            && (i.selected_instance.is_none()
+                || native_input::window_start(i.clock.scope) != i.selected_instance)
+        {
+            i.selected_instance = None;
+            return Err("请先选择一个可用的窗口");
         }
         if !i.clock.start(ready, excluded) {
-            i.notice("F8、接管或隐身不可用");
-            return;
+            return Err("F8、接管或隐身不可用");
         }
-        self.begin(&mut i)
+        i.login_id += 1;
+        self.begin(i);
+        Ok(())
     }
     fn begin(self: &Arc<Self>, i: &mut Inner) {
-        let Some(link) = i.link.clone() else { return };
-        let session = i.clock.stamp().session;
-        let (tx, rx) = watch::channel(None);
         let (send, mut input) = mpsc::channel::<Packet>(4);
         i.events = Some(send);
+        let Some(link) = i.link.clone() else {
+            // No WGC, network, or background observation in local mode.
+            let app = self.clone();
+            i.jobs.push(tauri::async_runtime::spawn(async move {
+                while let Some((stamp, serial)) = input.recv().await {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    if app.lock().clock.same_turn(stamp) {
+                        driver::handle(&app, None, stamp, serial).await;
+                    }
+                }
+            }));
+            i.notice(if i.automation {
+                "本机 · 等待指令"
+            } else {
+                "本机 · 操作已关闭"
+            });
+            return;
+        };
+        let session = i.clock.stamp().session;
+        let (tx, rx) = watch::channel(None);
         i.workers.retain(|w| !w.is_finished());
         i.workers.push(capture::start(
             i.clock.scope,
@@ -492,7 +564,7 @@ impl App {
                 // Coalesce speech and typing from the same short turn; never promote screen text to intent.
                 tokio::time::sleep(Duration::from_millis(180)).await;
                 if !app.lock().clock.same_turn(stamp) {continue;}
-                if driver::handle(&app,&link,&rx,stamp,serial).await{continue}
+                if driver::handle(&app,Some((&link,&rx)),stamp,serial).await{continue}
                 let Some(f) = rx.borrow().clone() else {
                     continue;
                 };
@@ -535,48 +607,87 @@ impl App {
         }
         i.stop_voice();
         i.clock.microphone(on);
-        i.live.configure(i.clock.replies, i.scene);
-        let audio = i.live.microphone(on);
+        let backend = match i.link.clone() {
+            Some(link) if i.duplex => {
+                i.live.configure(i.clock.replies, i.scene);
+                if let Some(rx) = i.live.microphone(on) {
+                    i.network = Some(tauri::async_runtime::spawn(crate::companion::run(
+                        self.clone(),
+                        link.clone(),
+                        i.memory.id(),
+                        rx,
+                    )));
+                }
+                speech::Backend::Duplex(link)
+            }
+            other => {
+                i.live.recognition_only(on);
+                other.map_or(speech::Backend::Windows, speech::Backend::Paraformer)
+            }
+        };
         if !on {
+            i.notice("麦克风已关闭");
             return;
         }
-        let Some(link) = i.link.clone() else { return };
-        let id = i.memory.id();
-        if let Some(rx) = audio {
-            i.network = Some(tauri::async_runtime::spawn(crate::companion::run(
-                self.clone(),
-                link.clone(),
-                id,
-                rx,
-            )));
-        }
+        i.notice(match &backend {
+            speech::Backend::Windows => "正在听 · Windows 本机识别",
+            speech::Backend::Paraformer(_) => "正在听 · 仅 Paraformer 识别",
+            speech::Backend::Duplex(_) => "正在听 · 陪看已启用",
+        });
         i.voice = Some(tauri::async_runtime::spawn(speech::run(
             self.clone(),
-            link,
-            id,
+            backend,
+            i.memory.id(),
             i.live.generation,
             i.live.play.clone(),
             i.live.scene.subscribe(),
         )));
     }
+    // Only the native bar may request a toggle. IPC callers must supply an
+    // explicit state and the session that showed them the control.
     pub fn audio(self: &Arc<Self>, mic: bool) {
+        if let Err(e) = self.change_audio(mic, None) {
+            self.lock().notice(e);
+        }
+    }
+    fn change_audio(
+        self: &Arc<Self>,
+        mic: bool,
+        request: Option<(u64, bool)>,
+    ) -> Result<(), &'static str> {
         let mut i = self.lock();
-        if mic {
-            if i.clock.mode != Mode::Flow {
-                return;
+        if i.clock.mode != Mode::Flow || self.exit.closing() {
+            return Err("请先开启 Flow");
+        }
+        let was = if mic { i.clock.mic } else { i.clock.replies };
+        let next = match request {
+            Some((session, _)) if session != i.clock.stamp().session => {
+                return Err("会话已变化，请重新确认");
             }
-            let on = !i.clock.mic;
-            self.set_microphone(&mut i, on);
+            Some((_, enabled)) => enabled,
+            None => !was,
+        };
+        if next == was {
+            return Ok(());
+        }
+        if mic {
+            native_input::cancel();
+            i.clear_review();
+            i.memory.cancel("切换麦克风，已中止");
+            self.set_microphone(&mut i, next);
         } else {
-            let replies = !i.clock.replies;
-            i.clock.replies = replies;
+            if !i.duplex {
+                return Err("仅语音识别 · 不播放回答");
+            }
+            i.clock.replies = next;
             let scene = i.scene;
-            if !replies && (i.live.responding || !i.live.play.lock().unwrap().is_empty()) {
+            if !next && (i.live.responding || !i.live.play.lock().unwrap().is_empty()) {
                 i.memory.interrupt()
             }
-            i.live.configure(replies, scene);
+            i.live.configure(next, scene);
         }
         bar::redraw(i.bar);
+        Ok(())
     }
     fn clear_memory(self: &Arc<Self>) {
         native_input::cancel();
@@ -595,8 +706,25 @@ impl App {
         }
         i.notice("新任务 · 已清空本机会话记忆");
     }
-    pub fn submit(&self, text: String, source: Option<(Stamp, u64)>) -> Result<(), &'static str> {
+    pub fn submit(
+        &self,
+        text: String,
+        source: Option<(Stamp, u64)>,
+        session: u64,
+    ) -> Result<(), &'static str> {
         let mut i = self.lock();
+        if i.clock.stamp().session != session || i.clock.mode != Mode::Flow {
+            return Err("会话已变化，未提交指令");
+        }
+        if flow_core::local::credential(&text) {
+            return Err(flow_core::local::PASSWORD);
+        }
+        if !i.automation && i.link.is_none() {
+            return Err("请先在控制中开启电脑操作");
+        }
+        if source.is_none() && i.link.is_none() && i.live.speaking {
+            return Err("正在听语音，请等本段结束后再发文字指令");
+        }
         let serial = source.map_or_else(native_input::serial, |(_, serial)| serial);
         if source.is_some_and(|(s, _)| {
             serial != native_input::serial()
@@ -613,21 +741,23 @@ impl App {
         };
         let stamp = i.clock.record(event).ok_or("请开启 Flow 并输入单行文字")?;
         i.memory.cancel("指令已更新，旧任务中止");
-        i.memory.record(
-            stamp,
-            if source.is_some() {
-                Source::Paraformer
-            } else {
-                Source::Typed
-            },
-            &text,
-        );
+        let origin = match (source, i.link.is_some()) {
+            (None, _) => Source::Typed,
+            (Some(_), true) => Source::Paraformer,
+            (Some(_), false) => Source::WindowsSpeech,
+        };
+        i.memory.record(stamp, origin, &text);
         i.events
             .as_ref()
             .ok_or("未连接")?
             .try_send((stamp, serial))
             .map_err(|_| "请稍后再试")?;
-        i.notice("正在结合画面分析");
+        let local = i.link.is_none();
+        i.notice(if local {
+            "正在解析本机指令"
+        } else {
+            "正在结合画面分析"
+        });
         Ok(())
     }
 }
@@ -636,58 +766,176 @@ fn snapshot(state: tauri::State<'_, Arc<App>>) -> View {
     state.view()
 }
 #[tauri::command]
+fn start_flow(
+    state: tauri::State<'_, Arc<App>>,
+    session: u64,
+    local: bool,
+) -> Result<(), &'static str> {
+    let mut i = state.lock();
+    if i.clock.stamp().session != session || local != i.link.is_none() {
+        return Err("模式或窗口已变化，请重新确认");
+    }
+    state.inner().start(&mut i)
+}
+#[tauri::command]
+fn practice(state: tauri::State<'_, Arc<App>>) -> Result<(), &'static str> {
+    use std::io::Write;
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{HSTRING, w},
+    };
+    const HTML: &[u8] = include_bytes!("../../../../docs/practice.html");
+    const ERR: &str = "无法打开练习页，可直接打开 docs/practice.html";
+    if state.lock().clock.mode != Mode::Waiting {
+        return Err("请先停止 Flow 再打开练习页");
+    }
+    let dir = state.handle.path().app_cache_dir().map_err(|_| ERR)?;
+    std::fs::create_dir_all(&dir).map_err(|_| ERR)?;
+    // No URL, file name, command line or script is accepted from the webview.
+    use std::hash::{DefaultHasher, Hasher};
+    let mut version = DefaultHasher::new();
+    version.write(HTML);
+    let file = dir.join(format!("Flowdive-practice-{:016x}.html", version.finish()));
+    match std::fs::File::create_new(&file) {
+        Ok(mut f) => f.write_all(HTML).map_err(|_| ERR)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let info = std::fs::symlink_metadata(&file).map_err(|_| ERR)?;
+            if !info.is_file()
+                || info.len() != HTML.len() as u64
+                || std::fs::read(&file).map_err(|_| ERR)? != HTML
+            {
+                return Err(ERR);
+            }
+        }
+        _ => return Err(ERR),
+    }
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(file.as_os_str()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(ERR);
+    }
+    Ok(())
+}
+#[tauri::command]
 fn sources() -> Vec<Choice> {
     capture::choices()
 }
 #[tauri::command]
-fn select_source(state: tauri::State<'_, Arc<App>>, id: String) -> Result<(), &'static str> {
+fn select_source(
+    state: tauri::State<'_, Arc<App>>,
+    id: String,
+    session: u64,
+    local: bool,
+) -> Result<(), &'static str> {
     let scope = capture::choices()
         .into_iter()
         .find(|v| v.id == id)
         .ok_or("窗口已关闭")?
         .scope;
     let mut i = state.lock();
-    if scope != i.clock.scope {
+    if session != i.clock.stamp().session || local != i.link.is_none() {
+        return Err("模式或会话已变化，请重新选择");
+    }
+    if local && !matches!(scope, Scope::Window { .. }) {
+        return Err("本机模式只支持单个窗口");
+    }
+    let instance = native_input::window_start(scope);
+    if matches!(scope, Scope::Window { .. }) && instance.is_none() {
+        return Err("无法核实窗口身份，请重新选择");
+    }
+    if scope != i.clock.scope || instance != i.selected_instance {
+        i.selected_instance = instance;
         i.clock.select(scope);
         i.stop_visual();
         let stamp = i.clock.stamp();
-        i.memory.screen(stamp, "切换共享来源");
+        i.memory.screen(stamp, "切换目标窗口");
         i.history.clear();
         if i.clock.mode == Mode::Flow {
             state.begin(&mut i)
         } else {
+            i.notice(if instance.is_some() {
+                "已选择窗口 · 等待 Flow"
+            } else {
+                "已选择显示器"
+            });
             bar::redraw(i.bar)
         }
     }
     Ok(())
 }
 #[tauri::command]
-fn type_line(state: tauri::State<'_, Arc<App>>, text: String) -> Result<(), &'static str> {
-    if let Some(w) = state.handle.get_webview_window("main") {
-        w.hide().map_err(|_| "无法关闭输入框")?;
+fn type_line(
+    state: tauri::State<'_, Arc<App>>,
+    text: String,
+    session: u64,
+) -> Result<(), &'static str> {
+    state.submit(text, None, session)?;
+    if let Some(w) = state.handle.get_webview_window("main")
+        && w.hide().is_err()
+    {
+        state.takeover();
+        return Err("无法关闭输入框，已中止");
     }
-    state.submit(text, None)
+    Ok(())
 }
 #[tauri::command]
 fn dismiss(window: tauri::WebviewWindow) {
     let _ = window.hide();
 }
 #[tauri::command]
-fn preference(state: tauri::State<'_, Arc<App>>, enabled: bool) -> Result<(), &'static str> {
-    let dir = state
-        .handle
-        .path()
-        .app_config_dir()
-        .map_err(|_| "设置目录不可用")?;
-    std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(dir.join("reply"), if enabled { b"1" } else { b"0" }))
-        .map_err(|_| "设置无法保存")?;
-    state.lock().default_replies = enabled;
+fn audio_mode(
+    state: tauri::State<'_, Arc<App>>,
+    input: bool,
+    enabled: bool,
+    session: u64,
+) -> Result<(), &'static str> {
+    state.inner().change_audio(input, Some((session, enabled)))
+}
+#[tauri::command]
+fn companion_mode(
+    state: tauri::State<'_, Arc<App>>,
+    enabled: bool,
+    session: u64,
+) -> Result<(), &'static str> {
+    let mut i = state.lock();
+    if i.clock.stamp().session != session {
+        return Err("会话已变化，请重新确认");
+    }
+    if i.link.is_none() || i.clock.mode != Mode::Flow || i.clock.mic || i.busy {
+        return Err("请先连接并开启 Flow，关闭麦克风后再切换");
+    }
+    if let Some(network) = i.network.take() {
+        network.abort();
+    }
+    i.live.recognition_only(false);
+    i.duplex = enabled;
+    i.clock.replies = enabled;
+    i.notice(if enabled {
+        "本轮已允许实时陪看"
+    } else {
+        "仅语音识别 · 实时陪看已关"
+    });
     Ok(())
 }
 #[tauri::command]
-fn settings(state: tauri::State<'_, Arc<App>>, automation: bool, scene: Scene) {
+fn settings(
+    state: tauri::State<'_, Arc<App>>,
+    automation: bool,
+    scene: Scene,
+    session: u64,
+) -> Result<(), &'static str> {
     let mut i = state.lock();
+    if i.clock.stamp().session != session {
+        return Err("会话已变化，请重新确认");
+    }
     native_input::cancel();
     i.clock.invalidate();
     i.clear_review();
@@ -700,11 +948,15 @@ fn settings(state: tauri::State<'_, Arc<App>>, automation: bool, scene: Scene) {
         let replies = i.clock.replies;
         i.live.configure(replies, scene);
     }
+    let local = i.link.is_none();
     i.notice(if automation {
         "已允许执行 · 需明确指令"
+    } else if local {
+        "本机 · 操作已关闭"
     } else {
         "只读观察 · 不执行操作"
     });
+    Ok(())
 }
 #[tauri::command]
 fn temporary_review_mode(
@@ -732,9 +984,7 @@ fn temporary_review_mode(
 #[tauri::command]
 fn control(state: tauri::State<'_, Arc<App>>, action: String) {
     match action.as_str() {
-        "flow" => state.inner().toggle(),
-        "mic" => state.inner().audio(true),
-        "reply" => state.inner().audio(false),
+        "end" => state.stop("已停止 Flow"),
         "stop" => state.stop("F8 · 已急停"),
         "quit" => state.inner().quit(),
         "clear_memory" => state.inner().clear_memory(),
@@ -747,9 +997,22 @@ fn control(state: tauri::State<'_, Arc<App>>, action: String) {
         _ => {}
     }
 }
+// Only explicit workstation actions need to load a previous destination.
+fn workstation_host(app: &App) -> String {
+    let path = {
+        let i = app.lock();
+        if !i.host.is_empty() {
+            return i.host.clone();
+        }
+        i.saved_host.clone()
+    };
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|v| flow_transport::valid_dns(v))
+        .unwrap_or_default()
+}
 #[tauri::command]
 fn forget(state: tauri::State<'_, Arc<App>>, user: String) -> bool {
-    flow_transport::valid_user(&user) && vault::forget(&state.lock().host, &user)
+    flow_transport::valid_user(&user) && vault::forget(&workstation_host(&state), &user)
 }
 #[tauri::command]
 async fn login(
@@ -761,7 +1024,7 @@ async fn login(
 ) -> Result<(), &'static str> {
     let mut secret = Zeroizing::new(password);
     let host = if host.trim().is_empty() {
-        state.lock().host.clone()
+        workstation_host(&state)
     } else {
         host.trim().to_ascii_lowercase()
     };
@@ -785,7 +1048,7 @@ async fn login(
     let link = Connection::login(&host, user.clone(), secret.clone()).await?;
 
     let mut i = state.lock();
-    if id != i.login_id {
+    if id != i.login_id || i.clock.mode != Mode::Waiting {
         return Err("已取消登录");
     }
     let saved = !remember || vault::save(&host, &user, &secret);
@@ -808,22 +1071,14 @@ pub fn launch() {
     bar::dpi();
     tauri::Builder::default()
         .setup(|a| {
-            let pref = a
+            let mut state = Inner::new();
+            state.clock.replies = false;
+            state.saved_host = a
                 .path()
                 .app_config_dir()
                 .ok()
-                .and_then(|p| std::fs::read(p.join("reply")).ok())
-                .as_deref()
-                != Some(b"0");
-            let mut state = Inner::new(pref);
-            state.clock.replies = pref;
-            state.host = a
-                .path()
-                .app_config_dir()
-                .ok()
-                .and_then(|d| std::fs::read_to_string(d.join("host")).ok())
-                .filter(|v| flow_transport::valid_dns(v))
-                .unwrap_or_default();
+                .map(|d| d.join("host"))
+                .filter(|p| p.is_file());
             let app = Arc::new(App {
                 handle: a.handle().clone(),
                 state: Mutex::new(state),
@@ -842,6 +1097,11 @@ pub fn launch() {
                     if i.link.as_ref().is_some_and(|l| !l.alive()) {
                         i.stop("SSH 已断开，需重新连接");
                         i.link = None;
+                    } else if i.selected_instance.is_some()
+                        && native_input::window_start(i.clock.scope) != i.selected_instance
+                    {
+                        i.stop("所选窗口已关闭或更换，Flow 已停止");
+                        i.selected_instance = None;
                     }
                 }
             });
@@ -858,12 +1118,15 @@ pub fn launch() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            start_flow,
+            practice,
             settings,
             temporary_review_mode,
             sources,
             select_source,
             control,
-            preference,
+            audio_mode,
+            companion_mode,
             type_line,
             login,
             forget,
@@ -871,4 +1134,50 @@ pub fn launch() {
         ])
         .run(tauri::generate_context!())
         .expect("desktop initialization failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utterance() -> (Inner, Stamp) {
+        let mut session = Inner::new();
+        session.clock.select(Scope::Window { hwnd: 1, pid: 2 });
+        assert!(session.clock.start(true, true));
+        session.clock.microphone(true);
+        let stamp = session.clock.record(Event::VoiceStart).unwrap();
+        session
+            .memory
+            .start_recognition(stamp, Source::WindowsSpeech);
+        session.clock.record(Event::VoiceEnd);
+        (session, stamp)
+    }
+    #[test]
+    fn recognition_can_end_before_the_command_queue() {
+        let (mut session, stamp) = utterance();
+        session.automation = false;
+        assert!(!session.record_speech(stamp, native_input::serial(), "点击蓝色按钮"));
+        assert_eq!(session.view().transcript, "点击蓝色按钮");
+        assert!(!session.memory.query("另一个问题").contains("点击蓝色按钮"));
+        assert!(!session.memory.snapshot().contains("点击蓝色按钮"));
+        assert!(!session.clock.authorize(stamp));
+        let (mut session, stamp) = utterance();
+        assert!(session.record_speech(stamp, native_input::serial(), "新建标签页"));
+        assert_eq!(session.view().transcript, "新建标签页");
+    }
+    #[test]
+    fn recognition_after_takeover_is_passive_and_after_stop_is_discarded() {
+        let (mut session, stamp) = utterance();
+        assert!(!session.record_speech(
+            stamp,
+            native_input::serial().wrapping_add(1),
+            "新建标签页"
+        ));
+        assert_eq!(session.view().transcript, "新建标签页");
+        assert!(!session.memory.query("另一个问题").contains("新建标签页"));
+        session.clock.stop();
+        session.memory.reset();
+        assert!(!session.record_speech(stamp, native_input::serial(), "点击蓝色按钮"));
+        assert_eq!(session.view().transcript, "");
+    }
 }

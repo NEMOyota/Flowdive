@@ -124,7 +124,9 @@ impl Timeline {
     pub fn select(&mut self, scope: Scope) {
         self.scope = scope;
         self.session += 1;
-        self.speaking = false;
+        // The old window's review waiver must not transfer to another source.
+        // If audio continues, keep the freeze until its matching voice end.
+        self.skip_review = false;
         self.invalidate();
         self.events.clear()
     }
@@ -217,7 +219,13 @@ impl Timeline {
         if self.events.len() >= 32 {
             self.events.pop_front();
         }
+        let frozen = self.speaking && matches!(item, Event::Typed(_) | Event::Transcript(_));
         self.events.push_back((stamp, item));
+        if frozen {
+            // Mixed input is still available as dialogue, but the end of a
+            // speech segment cannot arm a command issued during the freeze.
+            self.invalidate();
+        }
         Some(stamp)
     }
     pub fn inputs(&self) -> impl Iterator<Item = &(Stamp, Event)> {
@@ -273,4 +281,5 @@ pub mod grounding;
 pub mod lifecycle;
 
 pub mod live;
+pub mod local;
 pub mod session;

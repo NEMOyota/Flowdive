@@ -1,17 +1,20 @@
-//! A detector runs on native 20 ms blocks before either network path.
+//! A detector runs on native 20 ms blocks before speech recognition.
 use std::collections::VecDeque;
+pub const MAX_SAMPLES: usize = 16000 * 20;
 #[derive(Default)]
 pub struct Vad {
     noise: f32,
     loud: u8,
     quiet: u8,
     active: bool,
+    over_limit: bool,
     pre: VecDeque<i16>,
     speech: Vec<i16>,
 }
 pub enum Edge {
     Start,
     End(Vec<i16>),
+    Discarded,
     None,
 }
 impl Vad {
@@ -34,11 +37,24 @@ impl Vad {
                 return Edge::Start;
             }
         } else {
-            self.speech.extend(frame);
+            // A truncation could turn one long sentence into two unrelated
+            // commands. Hold the freeze until a real pause and discard it all.
+            if !self.over_limit {
+                if self.speech.len() + frame.len() > MAX_SAMPLES {
+                    self.over_limit = true;
+                    self.speech.fill(0);
+                    self.speech.clear();
+                } else {
+                    self.speech.extend(frame);
+                }
+            }
             self.quiet = if hot { 0 } else { self.quiet.saturating_add(1) };
-            if self.quiet >= 20 || self.speech.len() >= 320000 {
+            if self.quiet >= 20 {
                 self.active = false;
                 self.loud = 0;
+                if std::mem::take(&mut self.over_limit) {
+                    return Edge::Discarded;
+                }
                 return Edge::End(std::mem::take(&mut self.speech));
             }
         }
@@ -47,7 +63,7 @@ impl Vad {
 }
 // IMA ADPCM, high nibble first, reset predictor and index per utterance (audioop).
 pub fn ima(samples: &[i16]) -> Option<Vec<u8>> {
-    if samples.is_empty() || samples.len() > 320000 || !samples.len().is_multiple_of(320) {
+    if samples.is_empty() || samples.len() > MAX_SAMPLES || !samples.len().is_multiple_of(320) {
         return None;
     }
     const STEP: [i32; 89] = [

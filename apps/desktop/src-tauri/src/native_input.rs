@@ -187,6 +187,48 @@ pub struct Geometry {
 fn fits(rect: RECT, w: u32, h: u32) -> bool {
     rect.right - rect.left == w as i32 && rect.bottom - rect.top == h as i32
 }
+fn process_start(pid: u32) -> Option<u64> {
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut t, mut e, mut k, mut u) = Default::default();
+        let times = GetProcessTimes(proc, &mut t, &mut e, &mut k, &mut u);
+        let _ = CloseHandle(proc);
+        times.ok()?;
+        Some(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+    }
+}
+// Pin the instance when a window is selected. A recycled PID/HWND pair
+// cannot inherit permission to receive input.
+pub fn window_start(scope: Scope) -> Option<u64> {
+    let Scope::Window { hwnd, pid } = scope else {
+        return None;
+    };
+    let h = HWND(hwnd as _);
+    let mut found = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut found));
+        if found != pid || pid == 0 || found == std::process::id() || !IsWindowVisible(h).as_bool()
+        {
+            return None;
+        }
+    }
+    process_start(pid)
+}
+
+/// Local UIA works in physical screen pixels without starting WGC.
+pub fn selected(scope: Scope, start: u64) -> Option<Geometry> {
+    let Scope::Window { hwnd, .. } = scope else {
+        return None;
+    };
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as _), &mut r).ok()? };
+    let geo = geometry(
+        scope,
+        r.right.checked_sub(r.left)?.try_into().ok()?,
+        r.bottom.checked_sub(r.top)?.try_into().ok()?,
+    )?;
+    (geo.surface.process_start == start && start != 0).then_some(geo)
+}
 pub fn geometry(scope: Scope, width: u32, height: u32) -> Option<Geometry> {
     unsafe {
         let h = GetForegroundWindow();
@@ -201,12 +243,7 @@ pub fn geometry(scope: Scope, width: u32, height: u32) -> Option<Geometry> {
         };
         GetGUIThreadInfo(tid, &mut gui).ok()?;
         let focus = gui.hwndFocus.0 as isize;
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut t, mut e, mut k, mut u) = Default::default();
-        let times = GetProcessTimes(proc, &mut t, &mut e, &mut k, &mut u);
-        let _ = CloseHandle(proc);
-        times.ok()?;
-        let process_start = ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        let process_start = process_start(pid)?;
         let mut window = RECT::default();
         GetWindowRect(h, &mut window).ok()?;
         let mut client = RECT::default();
@@ -306,6 +343,51 @@ fn elevated(pid: u32) -> Option<bool> {
     }
 }
 impl Geometry {
+    pub fn local_allowed(self) -> Result<()> {
+        if !matches!(self.surface.scope, Scope::Window { .. }) || !self.current() {
+            return Err(CHANGED);
+        }
+        if elevated(self.surface.pid) != Some(false) {
+            return Err("管理员窗口或权限无法核实 · 请手动操作");
+        }
+        let class_name = class(HWND(self.surface.foreground as _));
+        if matches!(
+            class_name.as_str(),
+            "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "RegEdit_RegEdit"
+        ) {
+            return Err("终端和系统管理工具请手动操作");
+        }
+        Ok(())
+    }
+    pub fn browser(self) -> bool {
+        if self.local_allowed().is_err() {
+            return false;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        unsafe {
+            let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self.surface.pid)
+            else {
+                return false;
+            };
+            let ok = QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(name.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(proc);
+            if ok.is_err() {
+                return false;
+            }
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        let exe = path.rsplit('\\').next().unwrap_or_default();
+        flow_core::local::browser(exe, &class(HWND(self.surface.foreground as _)))
+    }
+    pub fn exposed(self, pt: Pixel) -> bool {
+        self.current() && self.hit(pt).is_ok()
+    }
     pub fn current(self) -> bool {
         let s = self.surface;
         geometry(s.scope, s.width, s.height) == Some(self)
@@ -328,6 +410,13 @@ impl Geometry {
         }
     }
     pub fn inspect(self, step: &Step, p: Point) -> Result<(String, bool)> {
+        self.inspect_target(step, p, false)
+    }
+    pub fn inspect_local(self, step: &Step, p: Point) -> Result<(String, bool)> {
+        self.local_allowed()?;
+        self.inspect_target(step, p, true)
+    }
+    fn inspect_target(self, step: &Step, p: Point, local: bool) -> Result<(String, bool)> {
         if !self.current() {
             return Err(CHANGED);
         }
@@ -345,15 +434,25 @@ impl Geometry {
             class(hit)
         );
         let keyboard = matches!(step.kind, Kind::Type | Kind::Hotkey);
+        let focus = HWND(self.focus as _);
+        // A Chromium renderer may own a child HWND different from the
+        // focused UIA edit. The local path also checks the exact UIA runtime
+        // ID, keyboard focus and password flag before dispatch.
+        let within = local && (focus == window || unsafe { IsChild(window, focus) }.as_bool());
         if keyboard
             && (self.focus == 0
-                || (hit.0 as isize != self.focus
-                    && !unsafe { IsChild(HWND(self.focus as _), hit) }.as_bool()))
+                || (!within
+                    && hit.0 as isize != self.focus
+                    && !unsafe { IsChild(focus, hit) }.as_bool()))
         {
             return Err("输入框未聚焦，请先手动点入");
         }
         let edit = class(hit).eq_ignore_ascii_case("Edit");
-        if edit && unsafe { GetWindowLongW(hit, GWL_STYLE) } & ES_PASSWORD != 0 {
+        if (edit && unsafe { GetWindowLongW(hit, GWL_STYLE) } & ES_PASSWORD != 0)
+            || (keyboard
+                && class(focus).eq_ignore_ascii_case("Edit")
+                && unsafe { GetWindowLongW(focus, GWL_STYLE) } & ES_PASSWORD != 0)
+        {
             return Err("密码框请手动操作");
         }
         Ok((context, edit))
@@ -423,6 +522,43 @@ fn movement((x, y): Pixel) -> Result<INPUT> {
         })
     }
 }
+// Construct input batches separately so tests can check ordering and cleanup
+// without ever reaching SendInput.
+fn unicode_events(ch: char) -> (Vec<INPUT>, Vec<INPUT>) {
+    let mut buffer = [0; 2];
+    let units = ch.encode_utf16(&mut buffer);
+    let seq = units
+        .iter()
+        .flat_map(|&k| [key(k, true, false), key(k, true, true)])
+        .collect();
+    let release = units.iter().map(|&k| key(k, true, true)).collect();
+    (seq, release)
+}
+fn chord_events(keys: &[u16]) -> (Vec<INPUT>, Vec<INPUT>) {
+    let up = keys
+        .iter()
+        .rev()
+        .map(|&k| key(k, false, true))
+        .collect::<Vec<_>>();
+    let mut seq = keys
+        .iter()
+        .map(|&k| key(k, false, false))
+        .collect::<Vec<_>>();
+    seq.extend_from_slice(&up);
+    (seq, up)
+}
+fn click_events(kind: Kind) -> Result<(Vec<INPUT>, INPUT)> {
+    let (down, up) = match kind {
+        Kind::RightClick => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        Kind::Click | Kind::DoubleClick => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        _ => return Err("无效点击类型"),
+    };
+    let release = button(up, 0);
+    Ok((
+        [button(down, 0), release].repeat(if kind == Kind::DoubleClick { 2 } else { 1 }),
+        release,
+    ))
+}
 fn send(seq: &[INPUT], release: &[INPUT]) -> Result<()> {
     let n = unsafe { SendInput(seq, size_of::<INPUT>() as i32) } as usize;
     if n != seq.len() {
@@ -441,6 +577,16 @@ pub fn dispatch(
     a: Pixel,
     b: Option<Pixel>,
     live: impl Fn() -> bool,
+) -> Result<()> {
+    dispatch_checked(step, g, a, b, live, || Ok(()))
+}
+pub fn dispatch_checked(
+    step: &Step,
+    g: Geometry,
+    a: Pixel,
+    b: Option<Pixel>,
+    live: impl Fn() -> bool,
+    after_move: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let check = || {
         if !live()
@@ -465,32 +611,17 @@ pub fn dispatch(
         Type => {
             for ch in step.text.chars() {
                 check()?;
-                let units = ch.encode_utf16(&mut [0; 2]).to_vec();
-                let seq = units
-                    .iter()
-                    .flat_map(|&k| [key(k, true, false), key(k, true, true)])
-                    .collect::<Vec<_>>();
-                send(
-                    &seq,
-                    &units
-                        .iter()
-                        .map(|&k| key(k, true, true))
-                        .collect::<Vec<_>>(),
-                )?;
+                let (seq, release) = unicode_events(ch);
+                send(&seq, &release)?;
             }
         }
         Hotkey => {
-            let keys = combo(&step.combo).ok_or("组合键不可用")?;
-            let up = keys
-                .iter()
-                .rev()
-                .map(|&v| key(v, false, true))
-                .collect::<Vec<_>>();
-            let mut seq = keys
-                .iter()
-                .map(|&v| key(v, false, false))
-                .collect::<Vec<_>>();
-            seq.extend_from_slice(&up);
+            let keys = if step.combo == "ctrl+t" && g.browser() {
+                &[17, 84][..]
+            } else {
+                combo(&step.combo).ok_or("组合键不可用")?
+            };
+            let (seq, up) = chord_events(keys);
             check()?;
             send(&seq, &up)?
         }
@@ -508,6 +639,15 @@ pub fn dispatch(
                 return Err(CHANGED);
             }
             check()?;
+            after_move()?;
+            unsafe { GetCursorPos(&mut pt) }.map_err(|_| CHANGED)?;
+            if (pt.x, pt.y) != a
+                || g.hit(a)? != target
+                || unsafe { [1, 2, 4].iter().any(|&key| GetAsyncKeyState(key) < 0) }
+            {
+                return Err(CHANGED);
+            }
+            check()?;
             if matches!(step.kind, ScrollUp | ScrollDown) {
                 return send(
                     &[button(
@@ -517,16 +657,11 @@ pub fn dispatch(
                     &[],
                 );
             }
-            let (down, up) = if step.kind == RightClick {
-                (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-            } else {
-                (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-            };
-            let release = button(up, 0);
             if step.kind == Drag {
+                let release = button(MOUSEEVENTF_LEFTUP, 0);
                 let b = b.ok_or(CHANGED)?;
                 g.hit(b)?;
-                send(&[button(down, 0)], &[])?;
+                send(&[button(MOUSEEVENTF_LEFTDOWN, 0)], &[])?;
                 let result: Result<()> = (|| {
                     for j in 1..=12 {
                         let pos = (a.0 + (b.0 - a.0) * j / 12, a.1 + (b.1 - a.1) * j / 12);
@@ -540,14 +675,15 @@ pub fn dispatch(
                 send(&[release], &[])?;
                 result?
             } else {
-                let pair = [button(down, 0), release];
-                send(
-                    &pair.repeat(if step.kind == DoubleClick { 2 } else { 1 }),
-                    &[release],
-                )?
+                let (seq, release) = click_events(step.kind)?;
+                send(&seq, &[release])?
             }
         }
         _ => return Err("无效输入类型"),
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/support/input_records.rs"]
+mod records;

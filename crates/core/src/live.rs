@@ -128,8 +128,7 @@ impl Voice {
     pub fn silence(&self) {
         self.play.lock().unwrap().clear()
     }
-    // Dropping the microphone does not drop the sender or create another WebSocket.
-    pub fn microphone(&mut self, on: bool) -> Option<mpsc::Receiver<Chunk>> {
+    fn set_mic(&mut self, on: bool) {
         if self.mic != on {
             self.generation += 1;
             self.mic = on;
@@ -138,6 +137,19 @@ impl Voice {
             self.pending_asr = 0;
             self.silence();
         }
+    }
+    /// Recognition-only has no companion sender, pending playback or queue.
+    /// Muting a duplex session is a separate action that keeps its connection.
+    pub fn recognition_only(&mut self, on: bool) {
+        self.set_mic(on);
+        self.tx = None;
+        self.metrics = Metrics::default();
+        self.configure(false, Scene::Auto);
+        self.silence();
+    }
+    // Dropping the microphone does not drop the sender or create another WebSocket.
+    pub fn microphone(&mut self, on: bool) -> Option<mpsc::Receiver<Chunk>> {
+        self.set_mic(on);
         if on && self.tx.as_ref().is_none_or(mpsc::Sender::is_closed) {
             let (tx, rx) = mpsc::channel(DEPTH);
             self.tx = Some(tx);

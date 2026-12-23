@@ -7,20 +7,34 @@ const flags = [
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
   /(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{22,}/,
   /(?:password|api[_-]?key|secret|access[_-]?token)\s*[:=]\s*["'][^"'\n]{6,}["']/i,
-  /(?:ssh|https?):\/\/[^\/\s:@]+:[^\/\s@]+@/i,
+  // A NUL terminates a literal in the PE string table. Do not join a URL
+  // with an unrelated pointer containing 0x40 in the next data object.
+  /(?:ssh|https?):\/\/[^\/\s:@\0]+:[^\/\s@\0]+@/i,
   /\b[A-Za-z0-9_.-]+@[\w.-]+:\d{2,5}\b/,
 ];
-function safe(bytes) {
+function scan(input) {
   // OpenSSH security-key algorithm tag, not an API token.
-  const text = bytes
-    .toString("latin1")
-    .replaceAll("sk-ecdsa-sha2-nistp256-cert-v01@openssh.com", "");
+  const text = input.replaceAll(
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "",
+  );
   // No sensitive literal is passed to the exception.
   if (flags.some((p) => p.test(text)))
     throw Error("Potential credential. Review locally.");
 }
+function safe(bytes) {
+  scan(bytes.toString("latin1"));
+  // Windows also embeds UTF-16 strings, including at odd offsets.
+  for (const offset of [0, 1]) scan(bytes.toString("utf16le", offset));
+}
 function source() {
-  const names = execFileSync("git", ["ls-files", "-z"])
+  const names = execFileSync("git", [
+    "ls-files",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "-z",
+  ])
     .toString()
     .split("\0")
     .filter(Boolean);
@@ -38,7 +52,7 @@ function source() {
       throw Error("Unexpected tracked payload");
     safe(readFileSync(name));
   }
-  console.log("Checked tracked source files:", names.length);
+  console.log("Checked source files:", names.length);
 }
 function portable(dir) {
   const names = readdirSync(dir).sort();
@@ -78,7 +92,21 @@ else if (process.argv[2] === "self-test") {
     "ghp_" + "a".repeat(32),
     "password=" + '"example-secret"',
     "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
-  ])
-    assert.throws(() => safe(Buffer.from(s)));
+    ...["http", "https", "ssh"].map(
+      (scheme) =>
+        scheme + "://" + "someone" + ":" + "p%40ss" + "@" + "example.invalid",
+    ),
+  ]) {
+    for (const encoding of ["utf8", "utf16le"]) {
+      const sample = Buffer.from(s, encoding);
+      assert.throws(() => safe(sample));
+      assert.throws(() =>
+        safe(Buffer.concat([Buffer.from([0]), sample, Buffer.from([0])])),
+      );
+    }
+  }
+  for (const encoding of ["utf8", "utf16le"]) {
+    safe(Buffer.from("http://localhost:5173\0\0\0\u0001" + "@", encoding));
+  }
   safe(Buffer.from("token provided at runtime"));
 } else throw Error("Expected source, portable or self-test");

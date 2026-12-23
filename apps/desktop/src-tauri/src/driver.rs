@@ -20,6 +20,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 static NEXT: AtomicU64 = AtomicU64::new(1);
+pub fn next_id() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 pub struct Review {
     pub id: u64,
     pub label: String,
@@ -27,8 +30,59 @@ pub struct Review {
     pub accept: oneshot::Sender<Consent>,
 }
 pub type Video = watch::Receiver<Option<Frame>>;
-const STALE: &str = "已接管或任务过期 · 操作暂停";
+pub const STALE: &str = "已接管或任务过期 · 操作暂停";
 const OLD: &str = "画面已过期或控件已变化，未继续操作";
+pub fn live(app: &App, stamp: Stamp, serial: u64) -> bool {
+    let i = app.lock();
+    i.automation && i.hotkey && i.raw && i.clock.armed(stamp) && serial == input::serial()
+}
+
+// Both local and model-planned actions use the same physical confirmation.
+pub async fn consent(
+    app: &App,
+    stamp: Stamp,
+    serial: u64,
+    proposal: &Proposal,
+    step: &Step,
+) -> Result<Option<Consent>> {
+    let (accept, rx) = oneshot::channel();
+    {
+        let mut i = app.lock();
+        if !i.clock.armed(stamp) || serial != input::serial() {
+            return Err(STALE);
+        }
+        if proposal.risk == Risk::Ordinary || i.clock.skip_review() {
+            return Ok(None);
+        }
+        let label = step.summary();
+        if label
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+            > 50
+        {
+            return Err("确认内容过长，请拆分指令或手动操作");
+        }
+        input::reviewing(true);
+        i.review = Some(Review {
+            id: proposal.id,
+            proposal: proposal.clone(),
+            label,
+            accept,
+        });
+        i.notice("等待本机单次确认");
+        bar::redraw(i.bar);
+    }
+    let receipt = timeout(Duration::from_secs(20), rx)
+        .await
+        .map_err(|_| "确认已超时")?
+        .map_err(|_| "已取消操作")?;
+    if !live(app, stamp, serial) {
+        return Err(STALE);
+    }
+    Ok(Some(receipt))
+}
+
 struct Task<'a> {
     app: &'a Arc<App>,
     link: &'a Arc<Connection>,
@@ -42,12 +96,7 @@ struct Task<'a> {
 }
 impl Task<'_> {
     fn live(&self) -> bool {
-        let i = self.app.lock();
-        i.automation
-            && i.hotkey
-            && i.raw
-            && i.clock.armed(self.stamp)
-            && self.serial == input::serial()
+        live(self.app, self.stamp, self.serial)
     }
     fn recent(&self) -> Result<Frame> {
         if !self.live() {
@@ -135,32 +184,6 @@ impl Task<'_> {
         }
         Ok(points)
     }
-    async fn review(&self, proposal: Proposal, label: String) -> Result<Consent> {
-        let (accept, rx) = oneshot::channel();
-        {
-            let mut i = self.app.lock();
-            if !i.clock.armed(self.stamp) || self.serial != input::serial() {
-                return Err(STALE);
-            }
-            input::reviewing(true);
-            i.review = Some(Review {
-                id: proposal.id,
-                proposal,
-                label,
-                accept,
-            });
-            i.notice("等待本机单次确认");
-            bar::redraw(i.bar);
-        }
-        let receipt = timeout(Duration::from_secs(20), rx)
-            .await
-            .map_err(|_| "确认已超时")?
-            .map_err(|_| "已取消操作")?;
-        if !self.live() {
-            return Err(STALE);
-        }
-        Ok(receipt)
-    }
     async fn execute(&mut self, plan: &Frame, step: &Step) -> Result<()> {
         self.app
             .lock()
@@ -236,7 +259,7 @@ impl Task<'_> {
         {
             risk = Risk::Unknown
         }
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = next_id();
         let mut proposal = Proposal {
             stamp: first.at,
             id,
@@ -245,21 +268,7 @@ impl Task<'_> {
             risk,
             text: (step.kind == Kind::Type).then(|| step.text.clone()),
         };
-        let needs_review = risk != Risk::Ordinary && !self.app.lock().clock.skip_review();
-        let consent = if needs_review {
-            let label = step.summary();
-            if label
-                .chars()
-                .map(|c| if c.is_ascii() { 1 } else { 2 })
-                .sum::<usize>()
-                > 50
-            {
-                return Err("确认内容过长，请拆分指令或手动操作");
-            }
-            Some(self.review(proposal.clone(), label).await?)
-        } else {
-            None
-        };
+        let consent = consent(self.app, self.stamp, self.serial, &proposal, step).await?;
         // Only re-run grounding, never replay an input. Keep the exact
         // proposed point (and any one-shot consent) across independent views.
         let second = loop {
@@ -329,6 +338,13 @@ impl Task<'_> {
     async fn run(&mut self) -> Result<&'static str> {
         let mut budget = Budget::default();
         let mut seen = Vec::new();
+        let mut reformatted = false;
+        // An explicit one-action instruction ends on its own verified
+        // postcondition. A second plan could repeat the act under a new name.
+        let single = flow_core::local::parse(&self.original)
+            .ok()
+            .filter(|steps| steps.len() == 1)
+            .map(|steps| steps[0].step.kind);
         let mut frame = self.fresh(self.stamp.ms).await?;
         loop {
             budget.call()?;
@@ -339,12 +355,36 @@ impl Task<'_> {
             self.app
                 .lock()
                 .notice(format!("规划第 {} 步", budget.steps + 1));
-            let task = self.app.lock().memory.query(&task);
+            let mut task = self.app.lock().memory.query(&task);
+            if reformatted && seen.is_empty() {
+                task.push_str("\n请重新规划第一步。上次返回的 review 不是布尔类型。普通操作请省略 review，需要确认时写 \"review\":true。");
+            }
             let raw = self
                 .link
                 .infer(Service::Planner, &frame.jpeg, PLAN, &task, 256)
                 .await?;
-            let next = Step::parse(&raw, &self.original)?;
+            let mut next = match Step::parse(&raw, &self.original) {
+                Ok(next) => next,
+                Err(_) if seen.is_empty() && !reformatted && Step::quoted_review(&raw) => {
+                    // Never coerce "false" to permission. Re-plan only once
+                    // before the first action, on the same unchanged source.
+                    reformatted = true;
+                    self.app.lock().notice("规划字段格式不符 · 重新规划一次");
+                    let recent = self.recent()?;
+                    if recent.revision != frame.revision
+                        || recent.geo != frame.geo
+                        || recent.dims != frame.dims
+                    {
+                        return Err(OLD);
+                    }
+                    frame = recent;
+                    continue;
+                }
+                Err(reason) => return Err(reason),
+            };
+            if reformatted && seen.is_empty() {
+                next.review = true;
+            }
             match next.kind {
                 Kind::Done => {
                     return Ok(if seen.is_empty() {
@@ -360,6 +400,9 @@ impl Task<'_> {
                     continue;
                 }
                 _ => {}
+            }
+            if single.is_some_and(|expected| expected != next.kind) {
+                return Err("规划动作与用户的单步指令不符，未执行");
             }
             budget.step()?;
             if seen.last() == Some(&next.summary())
@@ -382,7 +425,15 @@ impl Task<'_> {
             executed?;
             let after = self.app.lock().clock.stamp().ms;
             self.app.lock().notice("已操作 · 正在复查");
-            frame = self.fresh(after + 280).await?;
+            let observed = self.fresh(after + 280).await?;
+            if matches!(
+                next.kind,
+                Kind::Click | Kind::DoubleClick | Kind::RightClick | Kind::Type
+            ) && observed.jpeg == frame.jpeg
+            {
+                return Err("已派发一次，画面未见变化，未能核实");
+            }
+            frame = observed;
             let question = self
                 .app
                 .lock()
@@ -405,6 +456,9 @@ impl Task<'_> {
             if !ok {
                 return Err("未能证实操作效果，已停止");
             }
+            if single.is_some() {
+                return Ok("已完成 · 复查通过");
+            }
             seen.push(next.summary());
             frame = self.recent()?;
         }
@@ -412,12 +466,11 @@ impl Task<'_> {
 }
 pub async fn handle(
     app: &Arc<App>,
-    link: &Arc<Connection>,
-    video: &Video,
+    online: Option<(&Arc<Connection>, &Video)>,
     stamp: Stamp,
     serial: u64,
 ) -> bool {
-    let (original, voice, context, require_review) = {
+    let (original, voice, context, require_review, local) = {
         let mut i = app.lock();
         let Some((original, voice)) = i.clock.inputs().find_map(|(s, e)| match e {
             Event::Transcript(t) if *s == stamp => Some((t.clone(), true)),
@@ -427,8 +480,19 @@ pub async fn handle(
             return false;
         };
         let correction = i.memory.continuation(&original);
-        if !i.automation || (!requested(&original) && !correction) {
+        let tab = flow_core::local::new_tab(&original);
+        let local =
+            online.is_none() || (tab && matches!(i.clock.scope, flow_core::Scope::Window { .. }));
+        if online.is_none() && !i.automation {
+            i.notice("电脑操作已关闭，未执行");
+            return true;
+        }
+        if !i.automation || (!local && !tab && !requested(&original) && !correction) {
             return false;
+        }
+        if local && let Err(reason) = flow_core::local::parse(&original) {
+            i.notice(reason);
+            return true;
         }
         if serial != input::serial() || !i.hotkey || !i.raw || !i.clock.authorize(stamp) {
             i.notice(STALE);
@@ -447,21 +511,29 @@ pub async fn handle(
             voice,
             i.clock.question(stamp).unwrap_or_default(),
             require_review,
+            local,
         )
     };
-    let mut task = Task {
-        app,
-        link,
-        video: video.clone(),
-        stamp,
-        serial,
-        original,
-        voice,
-        require_review,
-        context,
+    let run = async {
+        if local {
+            return crate::local_driver::run(app, stamp, serial, &original).await;
+        }
+        let (link, video) = online.ok_or("视觉服务尚未连接")?;
+        let mut task = Task {
+            app,
+            link,
+            video: video.clone(),
+            stamp,
+            serial,
+            original,
+            voice,
+            require_review,
+            context,
+        };
+        task.run().await
     };
     let result = tokio::select! {
-      r=timeout(Duration::from_millis(MAX_MS),task.run())=>r.unwrap_or(Err("任务超时 · 90 秒")),
+      r=timeout(Duration::from_millis(MAX_MS),run)=>r.unwrap_or(Err("任务超时 · 90 秒")),
       _=async{loop{sleep(Duration::from_millis(20)).await;
         if serial!=input::serial() || !app.lock().clock.armed(stamp){break}
       }}=>Err(STALE)

@@ -1,5 +1,8 @@
-use flow_core::echo::{Clean, Diagnostics, Echo, Reference, Scene};
-// cpal uses WASAPI on Windows. One microphone feeds both the local detector and the remote branches.
+use flow_core::{
+    echo::{Clean, Diagnostics, Echo, Reference, Scene},
+    session::Source,
+};
+// The default pipeline has no playback device, companion or video stream.
 use crate::shell::App;
 use flow_core::live::Playback;
 
@@ -36,48 +39,27 @@ fn tick() -> u64 {
 }
 
 type AudioResult<T> = Result<T, &'static str>;
-fn mic(tx: mpsc::Sender<[i16; 320]>, fault: Arc<AtomicBool>) -> AudioResult<Stream> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("未检测到麦克风")?;
-    let config = device
-        .default_input_config()
-        .map_err(|_| "无法读取麦克风")?;
-    let rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
-    if config.sample_format() != SampleFormat::F32 || rate < 16000 {
-        return Err("需要浮点 WASAPI 麦克风");
-    }
-    let (mut block, mut n, mut phase) = ([0i16; 320], 0, 0);
-    let fail = fault.clone();
-    let stream = device
-        .build_input_stream(
-            &config.into(),
-            move |samples: &[f32], _| {
-                for input in samples.chunks_exact(channels) {
-                    phase += 16000;
-                    if phase < rate {
-                        continue;
-                    }
-                    phase -= rate;
-                    block[n] = (input.iter().sum::<f32>() * 32767. / channels as f32) as i16;
-                    n += 1;
-                    if n == 320 {
-                        n = 0;
-                        if tx.try_send(block).is_err() {
-                            fault.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                }
-            },
-            move |_| fail.store(true, Ordering::Release),
-            None,
-        )
-        .map_err(|_| "打开麦克风失败")?;
-    stream.play().map_err(|_| "麦克风启动失败")?;
-    Ok(stream)
+#[derive(Clone)]
+pub enum Backend {
+    Windows,
+    Paraformer(Arc<Connection>),
+    Duplex(Arc<Connection>),
 }
+impl Backend {
+    fn source(&self) -> Source {
+        match self {
+            Self::Windows => Source::WindowsSpeech,
+            Self::Paraformer(_) | Self::Duplex(_) => Source::Paraformer,
+        }
+    }
+    async fn transcribe(&self, pcm: Vec<i16>) -> AudioResult<String> {
+        match self {
+            Self::Windows => crate::sapi::transcribe(pcm).await,
+            Self::Paraformer(link) | Self::Duplex(link) => link.transcribe(&pcm).await,
+        }
+    }
+}
+pub(crate) mod mic;
 fn speaker(
     play: Playback,
     fault: Arc<AtomicBool>,
@@ -132,13 +114,13 @@ fn speaker(
 }
 pub async fn run(
     app: Arc<App>,
-    link: Arc<Connection>,
+    backend: Backend,
     id: u64,
     generation: u64,
     play: Playback,
     scene: watch::Receiver<Scene>,
 ) {
-    if let Err(error) = pipeline(&app, link, id, generation, play, scene).await {
+    if let Err(error) = pipeline(&app, backend, id, generation, play, scene).await {
         let mut i = app.lock();
         if i.memory.id() == id && i.live.generation == generation {
             i.clock.microphone(false);
@@ -149,20 +131,25 @@ pub async fn run(
 }
 async fn pipeline(
     app: &Arc<App>,
-    link: Arc<Connection>,
+    backend: Backend,
     id: u64,
     generation: u64,
     play: Playback,
     mut scene: watch::Receiver<Scene>,
 ) -> AudioResult<()> {
+    let duplex = matches!(&backend, Backend::Duplex(_));
     let (tx, mut raw) = mpsc::channel(12);
     let (clean, mut blocks) = mpsc::channel(6);
     let reference = Arc::new(Mutex::new(Reference::default()));
     let tap = reference.clone();
-    let device = cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.name().ok())
-        .unwrap_or_default();
+    let device = if duplex {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let worker = std::thread::Builder::new()
         .name("flow-aec".into())
         .stack_size(8 * 1024 * 1024)
@@ -171,6 +158,18 @@ async fn pipeline(
             let mut active = Scene::Auto;
             let mut quiet_until = 0;
             while let Some(raw) = raw.blocking_recv() {
+                if !duplex {
+                    if clean
+                        .blocking_send(Clean {
+                            samples: raw,
+                            info: Diagnostics::default(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let next = scene.borrow_and_update().resolve(&device);
                 if next != active {
                     active = next;
@@ -212,8 +211,8 @@ async fn pipeline(
         })
         .map_err(|_| "音频处理线程启动失败")?;
     let fault = Arc::new(AtomicBool::new(false));
-    let output = speaker(play.clone(), fault.clone(), reference);
-    if output.is_err() {
+    let output = duplex.then(|| speaker(play.clone(), fault.clone(), reference));
+    if matches!(output, Some(Err(_))) {
         let mut i = app.lock();
         if i.memory.id() != id || i.live.generation != generation {
             return Ok(());
@@ -223,7 +222,7 @@ async fn pipeline(
         i.live.configure(false, scene);
         i.notice("输出设备不可用，已静音");
     }
-    let microphone = mic(tx, fault.clone())?;
+    let microphone = mic::open(tx, fault.clone())?;
     let mut asr = tokio::task::JoinSet::<(Stamp, u64, AudioResult<String>)>::new();
     let mut vad = Vad::default();
     let mut buf = Vec::with_capacity(16000);
@@ -261,7 +260,7 @@ async fn pipeline(
                         i.live.responding = false;
                         i.live.silence();
                         if let Some(stamp) = i.clock.record(Event::VoiceStart) {
-                            i.memory.voice_start(stamp);
+                            i.memory.start_recognition(stamp,backend.source());
                             speaking = Some((stamp, crate::native_input::serial()));
                         }
                         i.notice("正在听 · 操作冻结");
@@ -270,12 +269,15 @@ async fn pipeline(
                         i.clock.record(Event::VoiceEnd);
                         i.live.speaking = false;
                         if let Some((stamp, serial)) = speaking.take()
+                            && i.clock.same_utterance(stamp)
+                            && i.clock.same_turn(stamp)
                             && gate.allow()
                         {
                             if asr.len() < 6 {
-                                let c = link.clone();
-                                asr.spawn(async move { (stamp, serial, c.transcribe(&utterance).await) });
+                                let c = backend.clone();
+                                asr.spawn(async move { (stamp, serial, c.transcribe(utterance).await) });
                                 i.live.pending_asr = asr.len();
+                                i.notice("识别语音中");
                             } else {
                                 i.notice("转写队列已满，未提交指令")
                             }
@@ -283,7 +285,16 @@ async fn pipeline(
                             i.notice("语音受干扰，未提交指令")
                         }
                     }
+                    Edge::Discarded => {
+                        i.clock.record(Event::VoiceEnd);
+                        i.live.speaking = false;
+                        speaking = None;
+                        i.notice("语音过长，整段已忽略 · 请分成短句");
+                    }
                     Edge::None => {}
+                }
+                if !duplex {
+                    continue;
                 }
                 if buf.is_empty() {
                     i.clock.record(Event::Audio);
@@ -305,21 +316,24 @@ async fn pipeline(
                 }
                 i.live.pending_asr = asr.len();
                 if let Ok((stamp, serial, result)) = done {
+                    if !i.clock.same_utterance(stamp) || !i.clock.same_turn(stamp) {
+                        continue;
+                    }
                     match result {
-                        Ok(text) => {
-                            i.memory.transcript(stamp, &text);
-                            // Late ASR stays in conversation only. Never re-arm a cancelled action.
-                            if serial == crate::native_input::serial()
-                                && i.clock.same_utterance(stamp)
-                                && i.clock.current(stamp)
-                                && i.clock.same_turn(stamp)
-                            {
+                        Ok(text) if !text.trim().is_empty() && !text.chars().any(char::is_control) => {
+                            if i.record_speech(stamp,serial,&text) {
                                 drop(i);
-                                let _ = app.submit(text, Some((stamp, serial)));
+                                if let Err(reason)=app.submit(text, Some((stamp, serial)),stamp.session) {
+                                    let mut state=app.lock();
+                                    if state.clock.current(stamp){ state.notice(reason); }
+                                }
                             }
                         }
+                        Ok(_) => i.notice("没有识别到完整的单行指令"),
                         Err(e) => i.notice(e),
                     }
+                } else {
+                    i.notice("语音识别已中断");
                 }
             }
             _=tokio::time::sleep(Duration::from_secs(2))=>return Err("麦克风超时")

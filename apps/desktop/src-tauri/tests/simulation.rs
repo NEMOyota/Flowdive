@@ -14,8 +14,18 @@ use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
+#[path = "support/local.rs"]
+mod access;
 #[path = "../src/driver.rs"]
 mod driver;
+#[path = "../src/local_driver.rs"]
+mod local_driver;
+#[cfg(windows)]
+#[path = "../src/pcm.rs"]
+mod pcm;
+#[cfg(windows)]
+#[path = "support/workstation.rs"]
+mod workstation;
 thread_local! {
  static SENT:Cell<usize>=const{Cell::new(0)};
  static GENERATION:Cell<u64>=const{Cell::new(1)};
@@ -31,7 +41,34 @@ mod native_input {
     pub struct Geometry {
         pub surface: Surface,
     }
+    pub fn selected(scope: flow_core::Scope, start: u64) -> Option<Geometry> {
+        assert!(matches!(
+            scope,
+            flow_core::Scope::Window { hwnd: 10, pid: 22 }
+        ));
+        assert_eq!(start, 3);
+        Some(Geometry {
+            surface: Surface {
+                scope,
+                left: -1000,
+                top: 0,
+                width: 1000,
+                height: 700,
+                dpi: 144,
+                foreground: 10,
+                pid: 22,
+                process_start: start,
+                roi: 0,
+            },
+        })
+    }
     impl Geometry {
+        pub fn local_allowed(&self) -> Result<()> {
+            Ok(())
+        }
+        pub fn inspect_local(&self, step: &Step, point: Point) -> Result<(String, bool)> {
+            self.inspect(step, point)
+        }
         pub fn pixel(&self, p: Point) -> Result<(i32, i32)> {
             self.surface.map(p[0], p[1]).ok_or(CHANGED)
         }
@@ -39,16 +76,47 @@ mod native_input {
             Ok((String::new(), false))
         }
     }
+    pub fn dispatch_checked(
+        step: &Step,
+        g: Geometry,
+        pos: (i32, i32),
+        end: Option<(i32, i32)>,
+        live: impl Fn() -> bool,
+        after_move: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        assert!(live());
+        if matches!(
+            step.kind,
+            Kind::Click | Kind::DoubleClick | Kind::RightClick | Kind::ScrollUp | Kind::ScrollDown
+        ) {
+            after_move()?;
+            if !live() {
+                return Err(CHANGED);
+            }
+        }
+        dispatch(step, g, pos, end, live)
+    }
     pub fn dispatch(
-        _: &Step,
-        _: Geometry,
+        step: &Step,
+        g: Geometry,
         pos: (i32, i32),
         _end: Option<(i32, i32)>,
         live: impl Fn() -> bool,
     ) -> Result<()> {
         assert!(live());
+        #[cfg(windows)]
+        if workstation::is_fixture(g.surface) {
+            workstation::record_mock_click(step, pos)?;
+            return Ok(());
+        }
         assert_eq!(pos, (-500, 350));
         SENT.set(SENT.get() + 1);
+        if matches!(g.surface.scope, flow_core::Scope::Window { .. }) {
+            access::STEPS.with_borrow_mut(|steps| steps.push(step.clone()));
+            if access::CASE.get() == access::Scenario::Partial {
+                return Err("partial");
+            }
+        }
         Ok(())
     }
 }
@@ -87,6 +155,11 @@ enum Case {
     AutoVoice,
     AutoChanged,
     AutoUnverified,
+    BadReviewOnce,
+    BadReviewTwice,
+    BadAfterDispatch,
+    Unchanged,
+    DifferentAction,
     Human,
     Stop,
     Speak,
@@ -107,6 +180,7 @@ mod shell {
     }
     pub struct Inner {
         pub clock: Timeline,
+        pub selected_instance: Option<u64>,
         pub memory: flow_core::session::SessionManager,
         pub automation: bool,
         pub hotkey: bool,
@@ -128,6 +202,8 @@ mod shell {
     pub struct Connection {
         pub case: Case,
         pub calls: Mutex<Vec<Service>>,
+        #[cfg(windows)]
+        pub live: Option<Arc<flow_transport::Connection>>,
     }
     impl Connection {
         pub async fn infer(
@@ -136,8 +212,15 @@ mod shell {
             image: &[u8],
             role: &str,
             prompt: &str,
-            _: u32,
+            _limit: u32,
         ) -> Result<String> {
+            #[cfg(windows)]
+            if let Some(link) = &self.live {
+                self.calls.lock().unwrap().push(s);
+                let result = link.infer(s, image, role, prompt, _limit).await;
+                workstation::trace_inference(role, &result);
+                return result;
+            }
             if s == Service::Planner {
                 assert!(prompt.contains("screen_trajectory"));
                 if self.case == Case::FollowUp {
@@ -164,6 +247,15 @@ mod shell {
                 calls.len()
             };
             match role {
+                PLAN if self.case == Case::DifferentAction => {
+                    Ok(r#"{"kind":"double_click","target":"练习按钮"}"#.into())
+                }
+                PLAN if (self.case == Case::BadReviewOnce && n == 1)
+                    || self.case == Case::BadReviewTwice
+                    || (self.case == Case::BadAfterDispatch && SENT.get() > 0) =>
+                {
+                    Ok(r#"{"kind":"click","target":"练习按钮","review":"false"}"#.into())
+                }
                 PLAN => Ok(if SENT.get() == 0 {
                     r#"{"kind":"click","target":"练习按钮"}"#
                 } else {
@@ -172,7 +264,12 @@ mod shell {
                 .into()),
                 OWL => {
                     assert!(image.starts_with(&[255, 216]));
-                    assert_eq!(prompt.contains("局部放大图"), n >= 3);
+                    let first_local = if self.case == Case::BadReviewOnce {
+                        4
+                    } else {
+                        3
+                    };
+                    assert_eq!(prompt.contains("局部放大图"), n >= first_local);
                     let p = match self.case {
                         Case::Disagree if n >= 4 => "[520,500]",
                         Case::Retry if n == 4 => "[520,500]",
@@ -237,6 +334,8 @@ async fn exercise(case: Case) {
         memory.record(heard, flow_core::session::Source::Paraformer, phrase);
         memory.spoken(heard.utterance, "第一个是帮助，第二个是练习按钮", true);
         "按第二个帮我打开"
+    } else if case == Case::BadAfterDispatch {
+        "点击练习按钮，然后检查页面"
     } else {
         "点击练习按钮"
     };
@@ -245,6 +344,7 @@ async fn exercise(case: Case) {
     let app = Arc::new(shell::App {
         inner: Mutex::new(shell::Inner {
             clock,
+            selected_instance: None,
             memory,
             automation: case != Case::ReadOnly,
             hotkey: case != Case::NoHotkey,
@@ -260,6 +360,8 @@ async fn exercise(case: Case) {
     let conn = Arc::new(shell::Connection {
         case,
         calls: Default::default(),
+        #[cfg(windows)]
+        live: None,
     });
     let (tx, rx) = watch::channel(None);
     let fixture = async {
@@ -317,7 +419,11 @@ async fn exercise(case: Case) {
                 at: i.clock.stamp(),
                 revision,
                 geo: Some(native_input::Geometry { surface }),
-                jpeg: vec![SENT.get() as u8],
+                jpeg: vec![if case == Case::Unchanged {
+                    0
+                } else {
+                    SENT.get() as u8
+                }],
                 dims: (32, 32),
                 rgb: vec![0; 3072],
             }));
@@ -325,14 +431,18 @@ async fn exercise(case: Case) {
     };
     let handled = tokio::select! {
     _=fixture=>unreachable!(),
-    handled=driver::handle(&app,&conn,&rx,intent,native_input::serial())=>handled
+    handled=driver::handle(&app,Some((&conn,&rx)),intent,native_input::serial())=>handled
     };
     assert_eq!(handled, case != Case::ReadOnly);
     let calls = conn.calls.lock().unwrap();
     use Service::*;
     match case {
         Case::Pass | Case::FollowUp | Case::Auto | Case::CoarseOffset => {
-            assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner, Planner]);
+            if case == Case::FollowUp {
+                assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner, Planner]);
+            } else {
+                assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner]);
+            }
             assert!(app.lock().status.contains("复查通过"));
             assert!(
                 app.lock()
@@ -349,8 +459,15 @@ async fn exercise(case: Case) {
         }
         Case::ReadOnly | Case::NoHotkey => assert!(calls.is_empty()),
         Case::Disagree => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Owl]),
-        Case::Retry => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Owl, Planner, Planner]),
+        Case::Retry => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Owl, Planner]),
+        Case::Unchanged => assert_eq!(*calls, [Planner, Owl, Owl, Owl]),
+        Case::DifferentAction => assert_eq!(*calls, [Planner]),
         Case::NoLocal => assert_eq!(*calls, [Planner, Owl, Owl, Owl]),
+        Case::BadReviewOnce => {
+            assert_eq!(*calls, [Planner, Planner, Owl, Owl, Owl, Planner])
+        }
+        Case::BadReviewTwice => assert_eq!(*calls, [Planner, Planner]),
+        Case::BadAfterDispatch => assert_eq!(*calls, [Planner, Owl, Owl, Owl, Planner, Planner]),
         _ => assert_eq!(*calls, [Planner, Owl, Owl]),
     }
     assert_eq!(
@@ -364,6 +481,9 @@ async fn exercise(case: Case) {
                 | Case::CoarseOffset
                 | Case::Retry
                 | Case::AutoUnverified
+                | Case::BadReviewOnce
+                | Case::BadAfterDispatch
+                | Case::Unchanged
         ))
     );
     assert!(!app.lock().clock.armed(intent));
@@ -380,6 +500,11 @@ macro_rules! simulate {
 }
 simulate!(consent_ground_execute_verify, Pass);
 simulate!(read_only, ReadOnly);
+simulate!(quoted_review_can_trigger_only_one_new_plan, BadReviewOnce);
+simulate!(bad_review_twice_cannot_dispatch, BadReviewTwice);
+simulate!(no_replan_on_invalid_review_after_dispatch, BadAfterDispatch);
+simulate!(unchanged_screen_is_not_positive_evidence, Unchanged);
+simulate!(one_click_cannot_become_double_click, DifferentAction);
 simulate!(hotkey_taken, NoHotkey);
 simulate!(review_declined, Deny);
 simulate!(geometry_changed_during_review, Changed);
